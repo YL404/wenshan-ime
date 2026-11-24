@@ -67,6 +67,28 @@ public final class UserDict {
         return true
     }
 
+    /// 记一个用户学入的英文词（3 个字母起，按小写编码存储）。
+    @discardableResult
+    public func addEnglish(code: String, text: String) -> Bool {
+        guard code.utf8.count >= 3, isASCIIWord(text) else { return false }
+        for e in entries where e.code == code && e.text == text {
+            return false
+        }
+        entries.append(Entry(code: code, text: text, weight: userWeight))
+        dirty += 1
+        return true
+    }
+
+    /// 是否已包含完全相同的「编码 + 文本」。
+    func containsExact(code: String, text: String) -> Bool {
+        entries.contains { $0.code == code && $0.text == text }
+    }
+
+    /// 表里是否有自动学入或置顶的纯英文词条。
+    var hasEnglish: Bool {
+        entries.contains { isASCIIWord($0.text) }
+    }
+
     /// 自造词条数。
     public var count: Int { entries.count }
 
@@ -111,12 +133,24 @@ public final class UserDict {
         return true
     }
 
-    /// 返回编码以 prefix 开头的自造词，用户词频 f 计入分数，可以为 nil。
+    /// 返回编码以 prefix 开头的词条（供自定义短语 phrases.tsv 使用，含英文/邮箱等）。
     func lookup(_ prefix: [UInt8], _ limit: Int, _ f: Freq?) -> [Candidate] {
+        lookupEntries(prefix, limit, f, skipASCIIWords: false)
+    }
+
+    /// 返回编码以 prefix 开头的中文自造词，跳过纯英文词条免得污染双拼查词。
+    func lookupChinese(_ prefix: [UInt8], _ limit: Int, _ f: Freq?) -> [Candidate] {
+        lookupEntries(prefix, limit, f, skipASCIIWords: true)
+    }
+
+    private func lookupEntries(
+        _ prefix: [UInt8], _ limit: Int, _ f: Freq?, skipASCIIWords: Bool
+    ) -> [Candidate] {
         guard !prefix.isEmpty, limit > 0 else { return [] }
         let p = String(decoding: prefix, as: UTF8.self)
         var out: [Candidate] = []
         for e in entries where e.code.hasPrefix(p) {
+            if skipASCIIWords && isASCIIWord(e.text) { continue }
             let codeLen = e.code.utf8.count
             out = insertCandidate(
                 out,
@@ -127,6 +161,57 @@ public final class UserDict {
                     code: e.code),
                 limit)
         }
+        return out
+    }
+
+    /// 从用户词表里按小写前缀查纯英文词条（学入的新词与置顶英文词）。
+    func lookupEnglish(
+        _ prefix: [UInt8], exactOnly: Bool, limit: Int, freq: Freq?
+    ) -> [EnglishMatch] {
+        guard !prefix.isEmpty, limit > 0 else { return [] }
+        let p = String(decoding: prefix, as: UTF8.self)
+        var out: [EnglishMatch] = []
+        for e in entries where isASCIIWord(e.text) {
+            let exact = e.code == p
+            if exactOnly ? exact : e.code.hasPrefix(p) {
+                out.append(EnglishMatch(
+                    code: e.code, display: e.text, exact: exact,
+                    weight: e.weight, isUser: true, isPinned: e.weight >= pinnedWeight))
+            }
+        }
+        sortEnglishMatches(&out, freq: freq)
+        if out.count > limit { out.removeLast(out.count - limit) }
+        return out
+    }
+
+    /// 对用户学入的英文词做同样口径的容错匹配。
+    func fuzzyEnglish(_ query: [UInt8], limit: Int, freq: Freq?) -> [EnglishMatch] {
+        guard query.count >= englishMinFuzzy, limit > 0 else { return [] }
+        let maxDist = query.count >= 8 ? 2 : 1
+        var prev2 = [Int](repeating: 0, count: 48)
+        var prev1 = [Int](repeating: 0, count: 48)
+        var curr = [Int](repeating: 0, count: 48)
+        var out: [EnglishMatch] = []
+        query.withUnsafeBufferPointer { q in
+            for e in entries where isASCIIWord(e.text) {
+                let codeBytes = Array(e.code.utf8)
+                guard codeBytes.count >= q.count - maxDist, codeBytes.count <= 40 else { continue }
+                codeBytes.withUnsafeBufferPointer { w in
+                    if let hit = englishFuzzyDistance(
+                        q, w, maxDist: maxDist,
+                        prev2: &prev2, prev1: &prev1, curr: &curr)
+                    {
+                        out.append(EnglishMatch(
+                            code: e.code, display: e.text, exact: false,
+                            weight: e.weight, isUser: true, isPinned: e.weight >= pinnedWeight,
+                            editDistance: hit.dist, neighborMatch: hit.neighborMatch,
+                            isFullWord: hit.isFullWord))
+                    }
+                }
+            }
+        }
+        sortEnglishFuzzyMatches(&out, freq: freq)
+        if out.count > limit { out.removeLast(out.count - limit) }
         return out
     }
 
@@ -150,5 +235,15 @@ public final class UserDict {
     /// 文件在上次读写之后被别的进程改过或删掉。
     var changedOnDisk: Bool {
         !path.isEmpty && fileStamp(path) != diskStamp
+    }
+}
+
+/// 纯 ASCII 字母单词（a-z / A-Z），不含空格、数字、标点或汉字。
+@inline(__always)
+func isASCIIWord(_ text: String) -> Bool {
+    guard !text.isEmpty else { return false }
+    return text.utf8.allSatisfy {
+        ($0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z"))
+            || ($0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z"))
     }
 }

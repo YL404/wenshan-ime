@@ -14,6 +14,8 @@ let boostPerPick: Int64 = 1_000_000
 let maxPairEntries = 20_000
 let maxPairCount: UInt32 = 20
 let boostPerPair: Int64 = 200_000
+/// 中英同码竞争偏好最多保留的条数（键为「编码 \t zh|en」）。
+let maxMixPrefEntries = 2_000
 /// 上下文接续的有效时长（秒）：超过这个时间后不把上一句话的末字带进下一句。
 let contextTimeout: TimeInterval = 5.0
 /// 组句 DP 选分段时的用户词频加成上限（按编码隔离后不再有异读音劫持问题）。
@@ -25,6 +27,7 @@ let composeLastFreqBoost = 6.0
 struct FreqDelta {
     var codeKey: String?
     var legacyText: String?
+    var mixKey: String?
     var pairKeys: [String]
     var prevContext: String
     var prevContextAt: TimeInterval
@@ -39,6 +42,8 @@ public final class Freq {
     var codeCounts: [String: UInt32]
     /// 键是「上一个上屏词的末字 \t 当前词」。
     var pairs: [String: UInt32]
+    /// 中英同码竞争偏好：键是「小写缓冲 \t zh|en」，只在同缓冲同时存在中英候选时累计。
+    var mixPrefs: [String: UInt32]
     /// 最近一次上屏词的末字，作为下一次候选的上下文。
     var context: String
     /// 最近一次更新 context 的时间戳（referenceDate）。
@@ -52,11 +57,13 @@ public final class Freq {
         counts: [String: UInt32] = [:],
         codeCounts: [String: UInt32] = [:],
         pairs: [String: UInt32] = [:],
+        mixPrefs: [String: UInt32] = [:],
         path: String = ""
     ) {
         self.counts = counts
         self.codeCounts = codeCounts
         self.pairs = pairs
+        self.mixPrefs = mixPrefs
         self.context = ""
         self.contextAt = 0
         self.dirty = 0
@@ -86,6 +93,11 @@ public final class Freq {
                 guard !parts[0].isEmpty, !parts[1].isEmpty else { continue }
                 if isASCIILowerCode(parts[0]) {
                     f.codeCounts[String(parts[0]) + "\t" + String(parts[1])] = n
+                } else if parts[0].hasPrefix("~"),
+                          isASCIILowerCode(parts[0].dropFirst()),
+                          parts[1] == "zh" || parts[1] == "en"
+                {
+                    f.mixPrefs[String(parts[0].dropFirst()) + "\t" + String(parts[1])] = n
                 } else if parts[0].unicodeScalars.count == 1,
                           let scalar = parts[0].unicodeScalars.first, scalar.value >= 0x80
                 {
@@ -112,6 +124,47 @@ public final class Freq {
             return c
         }
         return counts[text] ?? 0
+    }
+
+    /// 英文词的历史选中次数：合并词库形态、小写形态与首字母大写形态，
+    /// 避免曾经按 Shift 选过一次 Title-case 后小写输入享受不到词频。
+    func englishPickCount(display: String, code: String) -> UInt32 {
+        guard !code.isEmpty else { return counts[display] ?? 0 }
+        var total = codeCounts[code + "\t" + display] ?? 0
+        if code != display {
+            total = total &+ (codeCounts[code + "\t" + code] ?? 0)
+        }
+        let titled = display.prefix(1).uppercased() + display.dropFirst()
+        if titled != display && titled != code {
+            total = total &+ (codeCounts[code + "\t" + titled] ?? 0)
+        }
+        return total
+    }
+
+    /// 同一小写缓冲上，用户历史偏向选中文还是英文。
+    func mixPref(_ lowerBuf: String, isEnglish: Bool) -> UInt32 {
+        mixPrefs[lowerBuf + (isEnglish ? "\ten" : "\tzh")] ?? 0
+    }
+
+    @discardableResult
+    func bumpMixPref(_ lowerBuf: String, isEnglish: Bool) -> String? {
+        guard isASCIILowerCode(lowerBuf[...]) else { return nil }
+        let key = lowerBuf + (isEnglish ? "\ten" : "\tzh")
+        let cur = mixPrefs[key] ?? 0
+        if cur < maxBoostCount {
+            mixPrefs[key] = cur + 1
+            dirty += 1
+            return key
+        }
+        return nil
+    }
+
+    @discardableResult
+    func removeMixPref(_ lowerBuf: String, isEnglish: Bool) -> Bool {
+        let key = lowerBuf + (isEnglish ? "\ten" : "\tzh")
+        guard mixPrefs.removeValue(forKey: key) != nil else { return false }
+        dirty += 1
+        return true
     }
 
     /// 主动清空上下文（切换输入框、输入标点或超时）。
@@ -177,7 +230,7 @@ public final class Freq {
         }
         dirty += 1
         return FreqDelta(
-            codeKey: codeKey, legacyText: legacyText, pairKeys: pairKeys,
+            codeKey: codeKey, legacyText: legacyText, mixKey: nil, pairKeys: pairKeys,
             prevContext: prevContext, prevContextAt: prevContextAt)
     }
 
@@ -188,6 +241,9 @@ public final class Freq {
         }
         if let text = delta.legacyText, let n = counts[text] {
             if n <= 1 { counts.removeValue(forKey: text) } else { counts[text] = n - 1 }
+        }
+        if let key = delta.mixKey, let n = mixPrefs[key] {
+            if n <= 1 { mixPrefs.removeValue(forKey: key) } else { mixPrefs[key] = n - 1 }
         }
         for key in delta.pairKeys {
             if let n = pairs[key] {
@@ -236,8 +292,9 @@ public final class Freq {
         let texts = cappedKeys(&counts, maxFreqEntries)
         let codeKeys = cappedKeys(&codeCounts, maxFreqEntries)
         let keys = cappedKeys(&pairs, maxPairEntries)
+        let mixKeys = cappedKeys(&mixPrefs, maxMixPrefEntries)
         var out = ""
-        out.reserveCapacity((texts.count + codeKeys.count + keys.count) * 14)
+        out.reserveCapacity((texts.count + codeKeys.count + keys.count + mixKeys.count) * 14)
         for text in texts {
             out += "\(text)\t\(counts[text] ?? 0)\n"
         }
@@ -246,6 +303,9 @@ public final class Freq {
         }
         for key in keys {
             out += "\(key)\t\(pairs[key] ?? 0)\n"
+        }
+        for key in mixKeys {
+            out += "~\(key)\t\(mixPrefs[key] ?? 0)\n"
         }
         try out.write(to: url, atomically: true, encoding: .utf8)
         dirty = 0

@@ -257,7 +257,10 @@ public final class Session {
     /// 回车：有缓冲时把编码原样上屏（中文态直接打英文的逃生口）。
     public func returnKey() -> Result {
         if mode == .chinese && !buffer.isEmpty {
-            return result(commitRaw(""), true)
+            let raw = buffer
+            let out = commitRaw("")
+            eng?.recordRawEnglish(raw, generation: editorGeneration)
+            return result(out, true)
         }
         return result("", false)
     }

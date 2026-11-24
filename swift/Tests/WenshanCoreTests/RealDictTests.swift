@@ -107,19 +107,54 @@ final class RealDictTests: XCTestCase {
             "B + vj 首页应包含「B 站」，实际: \(candidateTexts(s4.candidates))")
 
         if let eng = loadEnglishDict() {
-            for word in ["what", "hello", "world", "string"] {
+            for word in ["what", "hello", "world", "string", "api", "app", "gpu", "but"] {
                 let e = Engine(dict: d)
                 e.setEnglishDict(eng)
                 let s = Session(eng: e)
                 typeKeys(s, word)
-                XCTAssertEqual(s.candidates.first?.text, word, "期望 \(word) 排在首位")
+                XCTAssertEqual(
+                    s.candidates.first?.text.lowercased(), word,
+                    "期望 \(word) 排在首位，实际: \(candidateTexts(s.candidates))")
             }
-            for (code, expected) in [("haha", "哈哈"), ("name", "那么"), ("ai", "哎")] {
+            for (code, expected) in [
+                ("haha", "哈哈"), ("name", "那么"), ("ai", "哎"),
+                ("ken", "可能"), ("key", "可以"),
+            ] {
                 let e = Engine(dict: d)
                 e.setEnglishDict(eng)
                 let s = Session(eng: e)
                 typeKeys(s, code)
-                XCTAssertEqual(s.candidates.first?.text, expected, "期望中文真词 \(expected) 保持首位")
+                XCTAssertEqual(
+                    s.candidates.first?.text, expected,
+                    "期望中文 \(expected) 保持首位，实际: \(candidateTexts(s.candidates))")
+            }
+
+            // antigravity：没打全与打错都能在首页出候选，选过一次后 5 键 antig 直接首位。
+            let eAnti = Engine(dict: d)
+            eAnti.setEnglishDict(eng)
+            eAnti.setFreq(Freq())
+            let sAnti = Session(eng: eAnti)
+            typeKeys(sAnti, "antigrav")
+            XCTAssertEqual(sAnti.candidates.first?.text, "antigravity")
+            _ = sAnti.escape()
+
+            typeKeys(sAnti, "antigr")
+            XCTAssertTrue(
+                sAnti.candidates.prefix(2).contains { $0.text == "antigravity" },
+                "antigr 前两位应包含 antigravity，实际: \(candidateTexts(sAnti.candidates))")
+            let antiIdx = sAnti.candidates.firstIndex { $0.text == "antigravity" }!
+            XCTAssertEqual(sAnti.select(antiIdx).text, "antigravity")
+
+            typeKeys(sAnti, "antig")
+            XCTAssertEqual(sAnti.candidates.first?.text, "antigravity")
+            _ = sAnti.escape()
+
+            for typo in ["antigraiv", "antigravty", "antigraivty", "antigrabity"] {
+                _ = sAnti.escape()
+                typeKeys(sAnti, typo)
+                XCTAssertEqual(
+                    sAnti.candidates.first?.text, "antigravity",
+                    "期望 \(typo) 容错首位 antigravity，实际: \(candidateTexts(sAnti.candidates))")
             }
         }
     }
@@ -130,16 +165,19 @@ final class RealDictTests: XCTestCase {
         throw XCTSkip("性能用例在 release 下跑：swift test -c release --filter RealDictTests")
         #endif
         let d = try loadDict()
+        let eng = loadEnglishDict()
         let freq = Freq(counts: ["一": 3, "我们": 3])
-        for keys in ["yi", "nihk", "wofaxmv", "womfjixvuiyi"] {
+        for keys in ["yi", "nihk", "ken", "wofaxmv", "womfjixvuiyi", "antigr", "antigraiv"] {
             let n = 500
             let start = Date()
             for _ in 0..<n {
                 let e = Engine(dict: d)
+                if let eng { e.setEnglishDict(eng) }
                 e.setFreq(freq)
+                let s = Session(eng: e)
                 for b in keys.utf8 {
-                    _ = e.type(b)
-                    _ = e.hasNextPage()
+                    _ = s.type(b)
+                    _ = s.hasNextPage
                 }
             }
             let us = Date().timeIntervalSince(start) * 1e6 / Double(n * keys.utf8.count)

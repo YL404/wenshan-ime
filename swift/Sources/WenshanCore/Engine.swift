@@ -11,6 +11,14 @@ let pageSize = maxCandidates
 let maxPages = 20
 /// 纠错段最多保留的候选数。
 let maxCorrections = 20
+/// 奇数长度双拼简拼（差最后 1 键补全的 tierLong 词）达到该权重时视为强中文简拼，
+/// 全小写下与低中频英文精确词竞争首位（如 ken→可能、key→可以、bug→不过）。
+let strongChineseLongWeight: Int64 = 20_000
+/// 与强中文简拼撞码时，冷启动下默认排在首位的英文词频阈值（如 but/get/day/yes）。
+/// 无论默认谁在前，用户选词偏好都能通过 Freq.mixPrefs 反超。
+let highFreqEnglishWeight: UInt32 = 30_000
+/// 未收录的纯英文词经回车或兜底上屏累计达到该次数后，自动学入用户词表。
+let englishAutoLearnThreshold: UInt32 = 5
 
 /// 持有一次输入过程的全部状态。只在主线程上被调用，不加锁。
 public final class Engine {
@@ -63,11 +71,14 @@ public final class Engine {
     public func manage(_ text: String, pin: Bool) -> Bool {
         guard !text.isEmpty else { return false }
         var changed = false
+        let rawBuf = String(decoding: buf, as: UTF8.self)
+        let lowerBuf = rawBuf.lowercased()
         if pin {
-            let code = String(decoding: buf, as: UTF8.self)
+            let code = isASCIIWord(text) ? text.lowercased() : rawBuf
             changed = user?.pin(text, code: code) ?? false
         } else {
             changed = (freq?.remove(text) ?? false) || changed
+            changed = (freq?.removeMixPref(lowerBuf, isEnglish: isASCIIWord(text)) ?? false) || changed
             changed = (user?.remove(text) ?? false) || changed
         }
         if changed {
@@ -82,6 +93,9 @@ public final class Engine {
     public var englishQuery = false
     /// 当前输入前一个字符是否为数字（供单字量词提权）。
     public var afterDigit = false
+    /// 当前全小写缓冲同时命中了竞争中文词和精确英文词时记录该缓冲，
+    /// 选词时写入中英偏好供后续自动反超。
+    var competitiveEnglishBuf: String?
 
     struct CommitRecord {
         var freqDelta: FreqDelta?
@@ -219,6 +233,7 @@ public final class Engine {
         page = 0
         englishQuery = false
         afterDigit = false
+        competitiveEnglishBuf = nil
         picked.removeAll(keepingCapacity: true)
         pickedCode.removeAll(keepingCapacity: true)
         singles = 0
@@ -286,13 +301,35 @@ public final class Engine {
         // 这种情况把缓冲整个消耗掉即可。
         var used = c.codeLen
         if used > buf.count { used = buf.count }
+        let consumedFullBuf = used == buf.count
         let entryCode: String
         if pick == nil && !c.code.isEmpty {
             entryCode = c.code
         } else {
             entryCode = String(decoding: buf.prefix(used), as: UTF8.self)
         }
-        let delta = freq?.bump(text, code: entryCode)
+        var delta = freq?.bump(text, code: entryCode)
+        if pick == nil, consumedFullBuf, let compBuf = competitiveEnglishBuf {
+            let mixKey = freq?.bumpMixPref(compBuf, isEnglish: isASCIIWord(text))
+            if let mixKey {
+                delta?.mixKey = mixKey
+            }
+        }
+        var learnedCode: String?
+        var learnedText: String?
+        if pick == nil, c.score >> 40 == Int64(tierEnglishRaw), isLearnableEnglishWord(text) {
+            let lowerCode = text.lowercased()
+            let lowerBytes = Array(lowerCode.utf8)
+            let knownInDict = english?.containsExact(lowerBytes, display: text) ?? false
+            let knownInUser = user?.containsExact(code: lowerCode, text: text) ?? false
+            if !knownInDict && !knownInUser,
+               (freq?.count(text, code: lowerCode) ?? 0) >= englishAutoLearnThreshold,
+               user?.addEnglish(code: lowerCode, text: text) == true
+            {
+                learnedCode = lowerCode
+                learnedText = text
+            }
+        }
         // 连续单字选词说明词库里没有这个词，组合结束后记成自造词。
         // 编码只取这串单字自己占用的按键，不能带上前面选过的多字词。
         if c.codeLen == 2 {
@@ -319,8 +356,6 @@ public final class Engine {
             sessionValid = false
         }
         buf.removeFirst(used)
-        var learnedCode: String?
-        var learnedText: String?
         if buf.isEmpty {
             if singles >= 2 && pickedCode.count >= 4 {
                 let cStr = String(decoding: pickedCode, as: UTF8.self)
@@ -349,6 +384,7 @@ public final class Engine {
             sessionValid = true
             englishQuery = false
             afterDigit = false
+            competitiveEnglishBuf = nil
         }
         lastCommit = CommitRecord(
             freqDelta: delta,
@@ -360,6 +396,34 @@ public final class Engine {
         return (text, true)
     }
 
+    /// 回车把原始英文缓冲直接上屏时累计频次；词表未收录的纯英文词累计满
+    /// englishAutoLearnThreshold 次后自动学入用户词表，供后续前缀补全与容错。
+    func recordRawEnglish(_ raw: String, generation: Int = 0) {
+        guard isLearnableEnglishWord(raw) else { return }
+        let lowerCode = raw.lowercased()
+        let lowerBytes = Array(lowerCode.utf8)
+        let delta = freq?.bump(raw, code: lowerCode)
+        var learnedCode: String?
+        var learnedText: String?
+        let knownInDict = english?.containsExact(lowerBytes, display: raw) ?? false
+        let knownInUser = user?.containsExact(code: lowerCode, text: raw) ?? false
+        if !knownInDict && !knownInUser,
+           (freq?.count(raw, code: lowerCode) ?? 0) >= englishAutoLearnThreshold,
+           user?.addEnglish(code: lowerCode, text: raw) == true
+        {
+            learnedCode = lowerCode
+            learnedText = raw
+        }
+        if delta != nil || learnedCode != nil {
+            lastCommit = CommitRecord(
+                freqDelta: delta,
+                learnedUserCode: learnedCode,
+                learnedUserText: learnedText,
+                committedAt: Date.timeIntervalSinceReferenceDate,
+                generation: generation)
+        }
+    }
+
     /// 重建候选流并回到第 1 页。每次按键算到第 2 页：候选窗要靠 HasNextPage
     /// 判断有没有下一页，一次算够免得每键重算两遍。
     func refresh() {
@@ -368,8 +432,11 @@ public final class Engine {
         exhausted = false
         cands = []
         page = 0
-        guard !buf.isEmpty else { return }
-        if dict == nil, english == nil { return }
+        guard !buf.isEmpty else {
+            competitiveEnglishBuf = nil
+            return
+        }
+        if dict == nil, english == nil, !(user?.hasEnglish ?? false) { return }
         ensure(2 * pageSize)
     }
 
@@ -388,72 +455,248 @@ public final class Engine {
         if let alt = umlautVariant(buf) {
             normal = collect(alt, limit, normal)
         }
-        let directExactMatch = (normal.first?.score ?? 0) >> 40 >= Int64(tierExact)
-        normal = mergeCandidates(normal, mixedCandidates(buf, limit), limit)
+        let topChinese = normal.first
+        let mixed = mixedCandidates(buf, limit)
+        normal = mergeCandidates(normal, mixed, limit)
         self.limit = limit
         exhausted = normal.count < limit
         if exhausted {
             normal.append(contentsOf: corrections(buf, normal))
         }
         stream = englishCandidates(
-            normal, includeTail: exhausted, directExactMatch: directExactMatch)
+            normal, includeTail: exhausted, topChinese: topChinese, hasMixed: !mixed.isEmpty)
         if page * pageSize < stream.count {
             setPage(page)
         }
     }
 
-    /// 英文候选的安插规则：精确命中整串的英文词在中文也有整段真词（tierExact）
-    /// 且全小写输入时放在第 2 位；若中文只是前缀、辅码单字、组句拼接、纠错、混输
-    /// 或用户输入了大写，英文精确词直接放首位。前缀补全追加在末尾，都不命中时给原文兜底。
-    /// 大小写由预编辑串推导，词库里的 display 只作为基准形态。
+    /// 英文候选的安插规则：
+    /// 1. 精确命中整串：用户输入大写时直排首位；全小写时看中文是否命中整段真词（tierExact）
+    ///    或强奇数简拼（差最后 1 键的 tierLong 高频词），后者按英文词频阈值切分默认位次，
+    ///    且用户在这条缓冲上的历史中英偏好（mixPrefs）可以反超。
+    /// 2. 5 字母以上的前缀补全与按需容错：若中文没有真词覆盖（仅有短前缀单字/辅码/组句）
+    ///    且非 Shift 混排，直接前置到首页（无组句、带大写或有用户词频时直排首位，冷启动
+    ///    与组句共存时排第 2），不再被大量单字挡在翻页之后；有中文真词时仍追加到末尾。
+    /// 3. 都不命中时给原文兜底。大小写由预编辑串推导，词库 display 作为基准形态。
     func englishCandidates(
-        _ normal: [Candidate], includeTail: Bool, directExactMatch: Bool
+        _ normal: [Candidate], includeTail: Bool, topChinese: Candidate?, hasMixed: Bool
     ) -> [Candidate] {
-        guard let english, englishQuery, !buf.isEmpty else { return normal }
-        let lower = Array(String(decoding: buf, as: UTF8.self).lowercased().utf8)
+        competitiveEnglishBuf = nil
+        let hasUserEnglish = user?.hasEnglish ?? false
+        guard english != nil || hasUserEnglish, englishQuery, !buf.isEmpty else { return normal }
+        let lowerStr = String(decoding: buf, as: UTF8.self).lowercased()
+        let lower = Array(lowerStr.utf8)
         guard lower.count >= englishMinExact,
               lower.allSatisfy({ $0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z") })
         else { return normal }
-        let exact = english.lookup(lower, exactOnly: true, limit: englishMaxCandidates)
-        let prefix = lower.count >= englishMinPrefix
-            ? english.lookup(lower, exactOnly: false, limit: englishMaxCandidates + exact.count)
-                .filter { !$0.exact }
-            : []
+
+        let topTier = topChinese.map { $0.score >> 40 } ?? -1
+        let topWeight = topChinese.map { $0.score & ((1 << 40) - 1) } ?? 0
+        let isChineseExact = topTier >= Int64(tierExact)
+        let isChineseOneAwayLong = buf.count % 2 == 1
+            && topTier == Int64(tierLong)
+            && topChinese?.codeLen == buf.count + 1
+        let isStrongChineseLong = isChineseOneAwayLong && topWeight >= strongChineseLongWeight
+        let hasChineseRealWord = topTier >= Int64(tierExact) || topTier == Int64(tierLong)
+        let hasChineseCompose = topTier == Int64(tierCompose)
+
+        let exact = mergeEnglishMatches(
+            english?.lookup(lower, exactOnly: true, limit: englishMaxCandidates, freq: freq) ?? [],
+            user?.lookupEnglish(lower, exactOnly: true, limit: englishMaxCandidates, freq: freq) ?? [],
+            limit: englishMaxCandidates)
+        let prefix: [EnglishMatch]
+        if lower.count >= englishMinPrefix {
+            let dictPrefix = english?.lookup(
+                lower, exactOnly: false, limit: englishMaxCandidates + exact.count, freq: freq)
+                .filter { !$0.exact } ?? []
+            let userPrefix = user?.lookupEnglish(
+                lower, exactOnly: false, limit: englishMaxCandidates, freq: freq)
+                .filter { !$0.exact } ?? []
+            prefix = mergeEnglishMatches(dictPrefix, userPrefix, limit: englishMaxCandidates)
+        } else {
+            prefix = []
+        }
+        let fuzzy: [EnglishMatch]
+        if lower.count >= englishMinFuzzy && exact.isEmpty && prefix.isEmpty
+            && !hasChineseRealWord && !hasMixed
+        {
+            let dictFuzzy = english?.fuzzyLookup(lower, limit: englishMaxCandidates, freq: freq) ?? []
+            let userFuzzy = user?.fuzzyEnglish(lower, limit: englishMaxCandidates, freq: freq) ?? []
+            fuzzy = mergeEnglishFuzzyMatches(dictFuzzy, userFuzzy, limit: englishMaxCandidates)
+        } else {
+            fuzzy = []
+        }
+
         var out = normal
-        if exact.isEmpty && prefix.isEmpty {
-            guard includeTail else { return out }
+        let hasUppercase = buf.contains { $0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z") }
+        let rawFallback = englishDisplay(String(decoding: buf, as: UTF8.self))
+
+        if exact.isEmpty && prefix.isEmpty && fuzzy.isEmpty {
+            let promoteRaw = !hasChineseRealWord && !hasChineseCompose && !hasMixed
+                && (hasUppercase || lower.count >= englishMinPrefix)
+            guard includeTail || promoteRaw else { return out }
             // 词表不认识这串字母：给一条原文兜底，让「中文态直接打英文」仍可选。
-            let raw = englishDisplay(String(decoding: buf, as: UTF8.self))
-            if !hasText(out, raw) {
-                out.append(Candidate(raw, buf.count, englishScore(tierEnglishRaw, 0)))
+            if !hasText(out, rawFallback) {
+                let rawCand = Candidate(
+                    rawFallback, buf.count, englishScore(tierEnglishRaw, 0), code: lowerStr)
+                if promoteRaw {
+                    let at = hasUppercase ? 0 : min(1, out.count)
+                    out.insert(rawCand, at: at)
+                } else {
+                    out.append(rawCand)
+                }
             }
             return out
         }
-        let hasUppercase = buf.contains { $0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z") }
-        // 中文没有命中整段真词（仅前缀/辅码单字/组句拼接/纠错/混输），或用户主动按了 Shift，
-        // 精确英文词直接排首位；中文整段真词（如「你」「哈哈」「那么」）在全小写下保持首位。
-        var at = (hasUppercase || !directExactMatch) ? 0 : min(1, out.count)
-        var shown = Set<String>()
-        for m in exact {
-            let text = englishDisplay(m.display)
-            shown.insert(text)
-            if hasText(out, text) { continue }
-            out.insert(Candidate(text, buf.count, englishScore(tierEnglishExact, m.weight)), at: at)
-            at += 1
+
+        let hasCompetitiveChinese = isChineseExact || isChineseOneAwayLong
+        if !hasUppercase && !exact.isEmpty && hasCompetitiveChinese {
+            competitiveEnglishBuf = lowerStr
         }
-        if includeTail {
+
+        var shown = Set<String>()
+        var nextAt = 0
+        if !exact.isEmpty {
+            var exactFirst: Bool
+            if hasUppercase || exact[0].isPinned {
+                exactFirst = true
+            } else if isChineseExact {
+                exactFirst = false
+            } else if isStrongChineseLong {
+                exactFirst = exact[0].weight >= highFreqEnglishWeight
+            } else {
+                exactFirst = true
+            }
+            if !hasUppercase && !exact[0].isPinned && hasCompetitiveChinese {
+                let enPref = freq?.mixPref(lowerStr, isEnglish: true) ?? 0
+                let zhPref = freq?.mixPref(lowerStr, isEnglish: false) ?? 0
+                if enPref > zhPref {
+                    exactFirst = true
+                } else if zhPref > enPref {
+                    exactFirst = false
+                }
+            }
+            nextAt = exactFirst ? 0 : min(1, out.count)
+            for m in exact {
+                let text = englishDisplay(m.display)
+                shown.insert(text)
+                if hasText(out, text) { continue }
+                out.insert(
+                    Candidate(text, buf.count, englishScore(tierEnglishExact, m.weight), code: m.code),
+                    at: nextAt)
+                nextAt += 1
+            }
+        }
+
+        let promotePrefix = !hasChineseRealWord && !hasMixed
+        if !prefix.isEmpty {
+            if promotePrefix {
+                var at: Int
+                if !exact.isEmpty {
+                    at = nextAt
+                } else {
+                    let topLearned = prefix[0].isUser
+                        || (freq?.englishPickCount(display: prefix[0].display, code: prefix[0].code) ?? 0) > 0
+                    let firstSlot = hasUppercase || !hasChineseCompose || topLearned
+                    at = firstSlot ? 0 : min(1, out.count)
+                }
+                var inserted = 0
+                for m in prefix {
+                    let text = englishDisplay(m.display)
+                    if shown.contains(text) || hasText(out, text) { continue }
+                    shown.insert(text)
+                    out.insert(
+                        Candidate(
+                            text, buf.count, englishScore(tierEnglishPrefix, m.weight), code: m.code),
+                        at: at)
+                    at += 1
+                    inserted += 1
+                    if inserted >= englishMaxCandidates { break }
+                }
+            } else if includeTail {
+                var inserted = 0
+                for m in prefix {
+                    let text = englishDisplay(m.display)
+                    if shown.contains(text) || hasText(out, text) { continue }
+                    shown.insert(text)
+                    out.append(Candidate(
+                        text, buf.count,
+                        englishScore(tierEnglishPrefix, m.weight), code: m.code))
+                    inserted += 1
+                    if inserted >= englishMaxCandidates { break }
+                }
+            }
+        }
+
+        if !fuzzy.isEmpty {
+            let topLearned = fuzzy[0].isUser
+                || (freq?.englishPickCount(display: fuzzy[0].display, code: fuzzy[0].code) ?? 0) > 0
+            let firstSlot = hasUppercase || !hasChineseCompose || topLearned
+            var at = firstSlot ? 0 : min(1, out.count)
             var inserted = 0
-            for m in prefix {
+            for m in fuzzy {
                 let text = englishDisplay(m.display)
                 if shown.contains(text) || hasText(out, text) { continue }
                 shown.insert(text)
-                out.append(Candidate(
-                    text, buf.count,
-                    englishScore(tierEnglishPrefix, m.weight)))
+                out.insert(
+                    Candidate(
+                        text, buf.count, englishScore(tierEnglishPrefix, m.weight), code: m.code),
+                    at: at)
+                at += 1
                 inserted += 1
                 if inserted >= englishMaxCandidates { break }
             }
+            if includeTail && !shown.contains(rawFallback) && !hasText(out, rawFallback) {
+                out.append(Candidate(
+                    rawFallback, buf.count, englishScore(tierEnglishRaw, 0), code: lowerStr))
+            }
         }
+        return out
+    }
+
+    func mergeEnglishMatches(
+        _ a: [EnglishMatch], _ b: [EnglishMatch], limit: Int
+    ) -> [EnglishMatch] {
+        if b.isEmpty { return Array(a.prefix(limit)) }
+        if a.isEmpty { return Array(b.prefix(limit)) }
+        var byDisplay: [String: EnglishMatch] = [:]
+        for m in a + b {
+            if let old = byDisplay[m.display] {
+                let keepNew = m.isPinned != old.isPinned
+                    ? m.isPinned
+                    : englishEffectiveWeight(m, freq: freq) > englishEffectiveWeight(old, freq: freq)
+                if keepNew { byDisplay[m.display] = m }
+            } else {
+                byDisplay[m.display] = m
+            }
+        }
+        var out = Array(byDisplay.values)
+        sortEnglishMatches(&out, freq: freq)
+        if out.count > limit { out.removeLast(out.count - limit) }
+        return out
+    }
+
+    func mergeEnglishFuzzyMatches(
+        _ a: [EnglishMatch], _ b: [EnglishMatch], limit: Int
+    ) -> [EnglishMatch] {
+        if b.isEmpty { return Array(a.prefix(limit)) }
+        if a.isEmpty { return Array(b.prefix(limit)) }
+        var byDisplay: [String: EnglishMatch] = [:]
+        for m in a + b {
+            if let old = byDisplay[m.display] {
+                if m.editDistance < old.editDistance
+                    || (m.editDistance == old.editDistance
+                        && englishEffectiveWeight(m, freq: freq) > englishEffectiveWeight(old, freq: freq))
+                {
+                    byDisplay[m.display] = m
+                }
+            } else {
+                byDisplay[m.display] = m
+            }
+        }
+        var out = Array(byDisplay.values)
+        sortEnglishFuzzyMatches(&out, freq: freq)
+        if out.count > limit { out.removeLast(out.count - limit) }
         return out
     }
 
@@ -514,7 +757,7 @@ public final class Engine {
             cands = mergeCandidates(cands, phrases.lookup(buf, limit, freq), limit)
         }
         if let user {
-            cands = mergeCandidates(cands, user.lookup(buf, limit, freq), limit)
+            cands = mergeCandidates(cands, user.lookupChinese(buf, limit, freq), limit)
         }
         return cands
     }
@@ -569,13 +812,17 @@ public final class Engine {
         if prefix.allSatisfy({ $0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z") }) {
             return String(decoding: prefix, as: UTF8.self)
         }
-        guard let english else { return nil }
         let lower = Array(String(decoding: prefix, as: UTF8.self).lowercased().utf8)
         guard lower.count >= englishMinExact,
-              lower.allSatisfy({ $0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z") }),
-              let match = english.lookup(lower, exactOnly: true, limit: 1).first
+              lower.allSatisfy({ $0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z") })
         else { return nil }
-        return englishDisplay(match.display, for: prefix)
+        if let match = english?.lookup(lower, exactOnly: true, limit: 1, freq: freq).first {
+            return englishDisplay(match.display, for: prefix)
+        }
+        if let match = user?.lookupEnglish(lower, exactOnly: true, limit: 1, freq: freq).first {
+            return englishDisplay(match.display, for: prefix)
+        }
+        return nil
     }
 
     /// 把当前页指向 stream 的第 target 页切片。调用前须保证该页有候选。
@@ -648,6 +895,13 @@ func hasText(_ cands: [Candidate], _ text: String) -> Bool {
         return true
     }
     return false
+}
+
+/// 满足自动学入用户英文词表的基本条件：纯 ASCII 字母且长度 3...maxBuf。
+@inline(__always)
+func isLearnableEnglishWord(_ text: String) -> Bool {
+    let n = text.utf8.count
+    return n >= 3 && n <= maxBuf && isASCIIWord(text)
 }
 
 /// 把 j/q/x/y + u 的两键组合改写成 j/q/x/y + v。
