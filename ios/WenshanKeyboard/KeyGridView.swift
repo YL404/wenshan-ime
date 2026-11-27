@@ -786,6 +786,9 @@ private final class KeyCapView: UIView {
         isUserInteractionEnabled = false
         layer.cornerRadius = cornerRadius
         layer.cornerCurve = .continuous
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+        layer.shadowRadius = 0.5
+        layer.shadowOpacity = 1
         isAccessibilityElement = true
         accessibilityTraits = .keyboardKey
         accessibilityIdentifier = spec.identifier
@@ -829,6 +832,12 @@ private final class KeyCapView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if bounds.width > 0, bounds.height > 0 {
+            layer.shadowPath = UIBezierPath(
+                roundedRect: bounds,
+                cornerRadius: layer.cornerRadius
+            ).cgPath
+        }
         titleLabel.frame = bounds.insetBy(dx: 2, dy: 0)
         iconView?.frame = bounds
         if let subLabel {
@@ -875,6 +884,9 @@ private final class KeyCapView: UIView {
         backgroundColor = isPressed
             ? KeyboardPalette.pressed
             : (isActive ? KeyboardPalette.accent : base)
+        layer.shadowColor = isPressed
+            ? UIColor.clear.cgColor
+            : KeyboardPalette.keyShadow.resolvedColor(with: traitCollection).cgColor
         titleLabel.textColor = isActive ? .white : .label
         iconView?.tintColor = isActive ? .white : .label
         subLabel?.textColor = isActive ? UIColor.white.withAlphaComponent(0.75) : .secondaryLabel

@@ -118,6 +118,7 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.setCandidateFont(currentCandidateFont())
         candidatePanel.setFont(currentCandidateFont())
         keyGrid.refreshAppearance()
+        keyPreview.refreshAppearance()
         updateKeys()
     }
 
@@ -685,7 +686,8 @@ extension KeyboardViewController: KeyGridDelegate {
         keyPreview.show(
             text: text,
             keyFrame: frameInView,
-            font: .systemFont(ofSize: metrics.keyFontSize + 4),
+            cornerRadius: metrics.keyCornerRadius,
+            font: .systemFont(ofSize: metrics.keyFontSize + 5, weight: .regular),
             highlighted: highlighted,
             preferAbove: preferAbove,
             in: view)

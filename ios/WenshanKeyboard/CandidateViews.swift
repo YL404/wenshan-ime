@@ -1,7 +1,6 @@
 import UIKit
 
-/// 顶栏按钮统一成键帽：圆角浅底、按下压暗、足够大的点击区。
-/// 避免它们看起来像一行 footer 文字。
+/// 顶栏按钮：静默态透明融入系统顶栏，按下时显出柔和圆角底，保持 44×36 舒适热区。
 @MainActor
 private func configureToolbarButton(
     _ button: UIButton, image: UIImage?, title: String?, action: @escaping () -> Void
@@ -13,26 +12,19 @@ private func configureToolbarButton(
     config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
     config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
         var out = incoming
-        out.font = .systemFont(ofSize: 16, weight: .medium)
+        out.font = .systemFont(ofSize: 15, weight: .medium)
         return out
     }
     config.imagePadding = 0
     button.configuration = config
     button.configurationUpdateHandler = { button in
         button.backgroundColor = button.isHighlighted
-            ? KeyboardPalette.pressed
-            : KeyboardPalette.key
-        button.layer.borderColor = KeyboardPalette.keyBorder
-            .resolvedColor(with: button.traitCollection)
-            .cgColor
+            ? KeyboardPalette.topBarPressed
+            : .clear
     }
-    button.backgroundColor = KeyboardPalette.key
-    button.layer.cornerRadius = 7
+    button.backgroundColor = .clear
+    button.layer.cornerRadius = 8
     button.layer.cornerCurve = .continuous
-    button.layer.borderWidth = 1
-    button.layer.borderColor = KeyboardPalette.keyBorder
-        .resolvedColor(with: button.traitCollection)
-        .cgColor
     button.translatesAutoresizingMaskIntoConstraints = false
     button.addAction(UIAction { _ in action() }, for: .touchUpInside)
 }
@@ -388,7 +380,8 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
             text: candidates[indexPath.item],
             index: indexPath.item,
             font: font,
-            isFirst: indexPath.item == 0)
+            isFirst: indexPath.item == 0,
+            showsTrailingSeparator: indexPath.item > 0 && indexPath.item + 1 < candidates.count)
         return cell
     }
 
@@ -530,6 +523,7 @@ final class CandidateCell: PressableCell {
 
     private let pillView = UIView()
     private let label = UILabel()
+    private let separator = UIView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -537,7 +531,7 @@ final class CandidateCell: PressableCell {
         contentView.layer.allowsGroupOpacity = false
 
         pillView.backgroundColor = KeyboardPalette.gridCell
-        pillView.layer.cornerRadius = 7
+        pillView.layer.cornerRadius = 8
         pillView.layer.cornerCurve = .continuous
         pillView.isUserInteractionEnabled = false
         pillView.isHidden = true
@@ -548,6 +542,11 @@ final class CandidateCell: PressableCell {
         label.textAlignment = .center
         label.lineBreakMode = .byTruncatingTail
         contentView.addSubview(label)
+
+        separator.backgroundColor = KeyboardPalette.candidateSeparator
+        separator.isUserInteractionEnabled = false
+        separator.isHidden = true
+        contentView.addSubview(separator)
     }
 
     required init?(coder: NSCoder) {
@@ -557,17 +556,26 @@ final class CandidateCell: PressableCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         let bounds = contentView.bounds
-        let verticalInset = max(2, floor((bounds.height - 36) / 2))
-        pillView.frame = bounds.insetBy(dx: 0, dy: verticalInset)
+        let verticalInset = max(2, floor((bounds.height - 34) / 2))
+        pillView.frame = bounds.insetBy(dx: 1, dy: verticalInset)
         label.frame = bounds.insetBy(dx: 11, dy: 0)
+        let sepHeight = max(14, bounds.height * 0.44)
+        separator.frame = CGRect(
+            x: bounds.width - 0.5,
+            y: (bounds.height - sepHeight) / 2,
+            width: 0.5,
+            height: sepHeight)
     }
 
-    func configure(text: String, index: Int, font: UIFont, isFirst: Bool) {
+    func configure(
+        text: String, index: Int, font: UIFont, isFirst: Bool, showsTrailingSeparator: Bool = false
+    ) {
         label.text = text
         label.font = isFirst ? .systemFont(ofSize: font.pointSize, weight: .semibold) : font
         setNeedsLayout()
         label.textColor = isFirst ? KeyboardPalette.accent : .label
         pillView.isHidden = !isFirst
+        separator.isHidden = !showsTrailingSeparator
         accessibilityIdentifier = "candidate_\(index)"
         accessibilityLabel = text
         accessibilityValue = isFirst ? "首选" : nil
@@ -576,21 +584,38 @@ final class CandidateCell: PressableCell {
     }
 }
 
-/// 展开后的全部候选：盖住键区，顶栏保留。网格按宽自动分列，整份候选一次滚动看完。
+/// 展开后的全部候选：盖住键区，顶栏保留。上方在单字与词组并存时提供词长快筛，
+/// 下面按宽自动分列，整份候选一次滚动看完。
 final class CandidatePanel: UIView {
-    var onSelect: ((Int) -> Void)? {
-        get { grid.onSelect }
-        set { grid.onSelect = newValue }
-    }
-    var menuProvider: ((Int) -> UIMenu?)? {
-        get { grid.menuProvider }
-        set { grid.menuProvider = newValue }
+    private enum Filter: Int, CaseIterable {
+        case all = 0
+        case single = 1
+        case multi = 2
+
+        var title: String {
+            switch self {
+            case .all: return "全部"
+            case .single: return "单字"
+            case .multi: return "词组"
+            }
+        }
     }
 
+    var onSelect: ((Int) -> Void)?
+    var menuProvider: ((Int) -> UIMenu?)?
+
+    private let filterBar = UIStackView()
+    private var filterButtons: [UIButton] = []
+    private var filterBarHeightConstraint: NSLayoutConstraint!
     private let grid = TextGridView(
         minColumns: 3,
         gridIdentifier: "candidate_panel_grid",
         adaptsWidthToContent: true)
+
+    private var allItems: [String] = []
+    private var visibleIndices: [Int] = []
+    private var activeFilter: Filter = .all
+    private var currentFont = UIFont.systemFont(ofSize: 17)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -599,14 +624,49 @@ final class CandidatePanel: UIView {
         // 不画自己的底板：和字母页/数字页一样露出 UIInputView 的系统键盘材质。
         backgroundColor = .clear
 
-        grid.style = makeStyle(font: .systemFont(ofSize: 17))
+        filterBar.axis = .horizontal
+        filterBar.spacing = 6
+        filterBar.distribution = .fillEqually
+        filterBar.translatesAutoresizingMaskIntoConstraints = false
+        for filter in Filter.allCases {
+            let button = UIButton(type: .system)
+            button.setTitle(filter.title, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+            button.layer.cornerRadius = 7
+            button.layer.cornerCurve = .continuous
+            button.accessibilityIdentifier = "candidate_filter_\(filter.rawValue)"
+            button.addAction(UIAction { [weak self] _ in
+                self?.selectFilter(filter)
+            }, for: .touchUpInside)
+            filterButtons.append(button)
+            filterBar.addArrangedSubview(button)
+        }
+
+        grid.style = makeStyle(font: currentFont)
+        grid.onSelect = { [weak self] displayIndex in
+            guard let self, self.visibleIndices.indices.contains(displayIndex) else { return }
+            self.onSelect?(self.visibleIndices[displayIndex])
+        }
+        grid.menuProvider = { [weak self] displayIndex in
+            guard let self, self.visibleIndices.indices.contains(displayIndex) else { return nil }
+            return self.menuProvider?(self.visibleIndices[displayIndex])
+        }
+
+        addSubview(filterBar)
         addSubview(grid)
+        filterBarHeightConstraint = filterBar.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
+            filterBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            filterBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            filterBar.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            filterBarHeightConstraint,
+
             grid.leadingAnchor.constraint(equalTo: leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: trailingAnchor),
-            grid.topAnchor.constraint(equalTo: topAnchor),
+            grid.topAnchor.constraint(equalTo: filterBar.bottomAnchor, constant: 2),
             grid.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        updateFilterButtons()
     }
 
     required init?(coder: NSCoder) {
@@ -614,22 +674,59 @@ final class CandidatePanel: UIView {
     }
 
     func setCandidates(_ candidates: [String]) {
-        grid.setItems(candidates)
+        allItems = candidates
+        activeFilter = .all
+        let hasSingle = candidates.contains { $0.count == 1 }
+        let hasMulti = candidates.contains { $0.count > 1 }
+        let showFilter = hasSingle && hasMulti
+        filterBar.isHidden = !showFilter
+        filterBarHeightConstraint.constant = showFilter ? 30 : 0
+        applyFilter()
     }
 
     func setFont(_ font: UIFont) {
+        currentFont = font
         grid.style = makeStyle(font: font)
         grid.reloadStyles()
     }
 
+    private func selectFilter(_ filter: Filter) {
+        guard filter != activeFilter else { return }
+        activeFilter = filter
+        applyFilter()
+    }
+
+    private func applyFilter() {
+        updateFilterButtons()
+        visibleIndices = allItems.indices.filter { idx in
+            switch activeFilter {
+            case .all: return true
+            case .single: return allItems[idx].count == 1
+            case .multi: return allItems[idx].count > 1
+            }
+        }
+        grid.setItems(visibleIndices.map { allItems[$0] })
+    }
+
+    private func updateFilterButtons() {
+        for (idx, button) in filterButtons.enumerated() {
+            let active = idx == activeFilter.rawValue
+            button.backgroundColor = active ? KeyboardPalette.key : KeyboardPalette.gridCell
+            button.setTitleColor(active ? KeyboardPalette.accent : .label, for: .normal)
+        }
+    }
+
     private func makeStyle(font: UIFont) -> (Int, String) -> TextGridView.Style {
-        { index, _ in
-            TextGridView.Style(
-                font: .systemFont(ofSize: font.pointSize, weight: index == 0 ? .semibold : .regular),
+        { [weak self] displayIndex, _ in
+            let originalIndex = self?.visibleIndices.indices.contains(displayIndex) == true
+                ? self!.visibleIndices[displayIndex]
+                : displayIndex
+            return TextGridView.Style(
+                font: .systemFont(ofSize: font.pointSize, weight: originalIndex == 0 ? .semibold : .regular),
                 inset: 10,
-                accessibilityIdentifier: "candidate_panel_\(index)",
-                accessibilityValue: index == 0 ? "首选" : nil,
-                isFirst: index == 0,
+                accessibilityIdentifier: "candidate_panel_\(originalIndex)",
+                accessibilityValue: originalIndex == 0 ? "首选" : nil,
+                isFirst: originalIndex == 0,
                 adjustsFontSizeToFitWidth: true)
         }
     }
