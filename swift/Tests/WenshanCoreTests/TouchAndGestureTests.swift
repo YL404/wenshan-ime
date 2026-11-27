@@ -155,5 +155,82 @@ final class TouchAndGestureTests: XCTestCase {
         e.setKeyFrames(frames)
         e.setTouchPoint(UInt8(ascii: "a"), KeyPoint(x: 60, y: 20))
         XCTAssertGreaterThan(e.typoBonus(UInt8(ascii: "a"), UInt8(ascii: "s")), 0)
+
+        // 真实触摸落在 a 键内部但贴近右侧 s 边界（x = 36，仍在 [0, 40] 内）也应获得显著加分；
+        // 落在键心（x = 20）或反方向边缘（x = 5）不应给 s 加分。
+        e.setTouchPoint(UInt8(ascii: "a"), KeyPoint(x: 36, y: 20))
+        let nearBorder = e.typoBonus(UInt8(ascii: "a"), UInt8(ascii: "s"))
+        XCTAssertGreaterThan(nearBorder, 2.0)
+
+        e.setTouchPoint(UInt8(ascii: "a"), KeyPoint(x: 20, y: 20))
+        XCTAssertEqual(e.typoBonus(UInt8(ascii: "a"), UInt8(ascii: "s")), 0)
+
+        e.setTouchPoint(UInt8(ascii: "a"), KeyPoint(x: 5, y: 20))
+        XCTAssertEqual(e.typoBonus(UInt8(ascii: "a"), UInt8(ascii: "s")), 0)
+    }
+
+    func testTouchCorrectionPromotesHighConfidenceShuangpinWord() {
+        // 模拟打「你好」(nihk) 时最后一拍按到 j 键右侧贴近 k 边界，
+        // 即使 nihj 存在低频拼凑候选，高置信度整词「你好」也应浮到前排。
+        let e = Engine(dict: buildDict([
+            Entry(code: "ni", text: "你", weight: 2000),
+            Entry(code: "hj", text: "焊", weight: 200),
+            Entry(code: "nihk", text: "你好", weight: 5000),
+        ]))
+        var frames: [KeyFrame?] = Array(repeating: nil, count: 26)
+        for i in 0..<26 { frames[i] = KeyFrame(x: 600, y: 0, width: 40, height: 40) }
+        func setFrame(_ ch: Character, x: Double, y: Double) {
+            frames[Int(ch.asciiValue! - UInt8(ascii: "a"))] = KeyFrame(x: x, y: y, width: 40, height: 40)
+        }
+        setFrame("n", x: 0, y: 80)
+        setFrame("i", x: 80, y: 0)
+        setFrame("h", x: 40, y: 40)
+        setFrame("j", x: 80, y: 40)
+        setFrame("k", x: 120, y: 40)
+        e.setKeyFrames(frames)
+
+        // n, i, h 落键心；j 落在 [80, 120] 内部右侧边缘 x = 117（紧贴 k）。
+        e.setTouchPoint(UInt8(ascii: "n"), KeyPoint(x: 20, y: 100))
+        _ = e.type(UInt8(ascii: "n"))
+        e.setTouchPoint(UInt8(ascii: "i"), KeyPoint(x: 100, y: 20))
+        _ = e.type(UInt8(ascii: "i"))
+        e.setTouchPoint(UInt8(ascii: "h"), KeyPoint(x: 60, y: 60))
+        _ = e.type(UInt8(ascii: "h"))
+        e.setTouchPoint(UInt8(ascii: "j"), KeyPoint(x: 117, y: 60))
+        _ = e.type(UInt8(ascii: "j"))
+
+        let topTexts = e.candidates.prefix(2).map(\.text)
+        XCTAssertTrue(topTexts.contains("你好"), "边界误触应把高频整词提到前 2 位，实际：\(topTexts)")
+    }
+
+    func testTouchCalibrationClampsPersistsAndRejectsOutliers() throws {
+        let dir = try makeTempDir()
+        let path = dir.appendingPathComponent("touch_calibration.json").path
+        let cal = TouchCalibration.load(path)
+        let frame = KeyFrame(x: 100, y: 100, width: 40, height: 50)
+        let letter = UInt8(ascii: "a")
+
+        // 极端离群点（偏移超过 0.75 键宽）应被拒绝。
+        cal.record(letter: letter, point: KeyPoint(x: 200, y: 125), frame: frame)
+        XCTAssertEqual(cal.offset(for: letter)?.count, 0)
+
+        // 连续输入偏右偏下样本，应被钳制在水平 ±20%、垂直 ±14% 以内。
+        for _ in 0..<20 {
+            cal.record(letter: letter, point: KeyPoint(x: 138, y: 145), frame: frame)
+        }
+        XCTAssertEqual(cal.calibratedKeyCount, 1)
+        let stat = try XCTUnwrap(cal.offset(for: letter))
+        XCTAssertLessThanOrEqual(stat.dx, TouchCalibration.maxHorizontalShift + 1e-9)
+        XCTAssertLessThanOrEqual(stat.dy, TouchCalibration.maxVerticalShift + 1e-9)
+        XCTAssertGreaterThan(stat.dx, 0.15)
+
+        let center = cal.effectiveCenter(for: letter, frame: frame)
+        XCTAssertGreaterThan(center.x, frame.centerX)
+        XCTAssertGreaterThan(center.y, frame.centerY)
+
+        try cal.save()
+        let reloaded = TouchCalibration.load(path)
+        XCTAssertEqual(reloaded.calibratedKeyCount, 1)
+        XCTAssertEqual(reloaded.offset(for: letter)?.count, 20)
     }
 }

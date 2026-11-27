@@ -128,6 +128,11 @@ final class KeyboardModel {
     }
     func setKeyFrames(_ frames: [KeyFrame?]) { bridge.setKeyFrames(frames) }
     func setTouchPoint(_ letter: UInt8, _ point: KeyPoint) { bridge.setTouchPoint(letter, point) }
+    func calibratedCenter(for letter: UInt8, in rect: CGRect) -> CGPoint {
+        let frame = KeyFrame(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+        let center = bridge.calibratedCenter(for: letter, frame: frame)
+        return CGPoint(x: center.x, y: center.y)
+    }
     func editorDidChange() { bridge.editorDidChange() }
 
     @discardableResult

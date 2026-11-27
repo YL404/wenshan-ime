@@ -1,8 +1,8 @@
 import Foundation
 
 /// 按错一键的邻键纠错：把缓冲按两键组切分，其中恰好一个组被 QWERTY 邻键
-/// 或对调变体替换，替换后的词必须真的在词库里。候选挂在 tierTypo 层，只补
-/// 正常候选剩下的空位，永远不抢首位。
+/// 或对调变体替换，替换后的词必须真的在词库里。默认挂在 tierTypo 层补在正常候选后；
+/// 具备高置信度触点落点信息时，Engine 可将高确信单整词纠错提到前排。
 ///
 /// 纠错跨度最多 3 个音节：更长的词组让词格拆成小段补，每条纠错边最多替换
 /// 一个两键组——漏键和多键不做，那要换一套打错的模型。
@@ -10,6 +10,14 @@ import Foundation
 /// 一条纠错替换边的额外罚分。只影响多条纠错路径之间选哪条，因为 tierTypo
 /// 已经把纠错候选压到正常候选之后。
 let typoPenalty = 10.0
+
+/// 带触点置信度元信息的纠错候选，供 Engine 判断是否具备前排竞争条件。
+struct TypoCorrection {
+    var candidate: Candidate
+    var spatialBonus: Double
+    var isSingleExactWord: Bool
+    var rawWeight: Double
+}
 
 /// QWERTY 键盘的邻键，含斜角：打错一键多半落在这些键上。
 /// 按字母顺序索引（a...z），不是键盘顺序。
@@ -72,22 +80,32 @@ func groupVariants(_ group: [UInt8]) -> [[UInt8]] {
 
 extension Dict {
     /// 返回按错一键的纠错候选：整段缓冲切成两键组，其中恰好一个组被变体替换。
-    /// touchBonus 由调用方按真实落点给「按到的键 → 想打的键」打分，
-    /// 只影响纠错路径之间的先后，不越过正常候选。
     func corrections(
         _ buf: [UInt8], _ limit: Int,
         touchBonus: ((UInt8, UInt8) -> Double)? = nil
     ) -> [Candidate] {
+        let positional: ((Int, UInt8, UInt8) -> Double)? = touchBonus.map { fn in
+            { _, from, to in fn(from, to) }
+        }
+        return correctionsDetailed(buf, limit, touchBonus: positional).map(\.candidate)
+    }
+
+    /// 返回带空间落点加分与整词标记的纠错候选。
+    /// touchBonus 接收（缓冲字节下标, 原键, 目标键），避免同字母连打互相覆盖落点。
+    func correctionsDetailed(
+        _ buf: [UInt8], _ limit: Int,
+        touchBonus: ((Int, UInt8, UInt8) -> Double)? = nil
+    ) -> [TypoCorrection] {
         guard buf.count >= 2, buf.count % 2 == 0, n > 0, limit > 0 else { return [] }
         return data.withUnsafeBytes { raw in
             correctionsRaw(raw, buf, limit, touchBonus)
         }
     }
 
-    func correctionsRaw(
+    private func correctionsRaw(
         _ raw: UnsafeRawBufferPointer, _ buf: [UInt8], _ limit: Int,
-        _ touchBonus: ((UInt8, UInt8) -> Double)?
-    ) -> [Candidate] {
+        _ touchBonus: ((Int, UInt8, UInt8) -> Double)?
+    ) -> [TypoCorrection] {
         let syls = buf.count / 2
 
         // best[t][i]：前 i 个音节、是否用过纠错替换（t=1）的最优分。
@@ -114,6 +132,9 @@ extension Dict {
                             best[t][j] = s
                             prev[t][j] = i
                             prevCode[t][j] = nil
+                            if t == 1 {
+                                touchScores[1][j] = touchScores[1][i]
+                            }
                         }
                     }
                 }
@@ -135,10 +156,10 @@ extension Dict {
                         if let touchBonus {
                             let original = buf[(p * 2)..<(p * 2 + 2)]
                             if original[original.startIndex] != v[0] {
-                                bonus += touchBonus(original[original.startIndex], v[0])
+                                bonus += touchBonus(p * 2, original[original.startIndex], v[0])
                             }
                             if original[original.startIndex + 1] != v[1] {
-                                bonus += touchBonus(original[original.startIndex + 1], v[1])
+                                bonus += touchBonus(p * 2 + 1, original[original.startIndex + 1], v[1])
                             }
                         }
                         let s = best[0][i] + log(Double(w) + 1) - segmentPenalty - typoPenalty + bonus
@@ -185,28 +206,49 @@ extension Dict {
             alts.append(a)
         }
 
-        var out: [Candidate] = []
+        let isSingleWord = path.count == 1
+        let totalTouchBonus = touchScores[1][syls]
+        var out: [TypoCorrection] = []
+
+        func insertDetailed(_ item: TypoCorrection) {
+            if let existing = out.firstIndex(where: { $0.candidate.text == item.candidate.text }) {
+                if item.candidate.score > out[existing].candidate.score {
+                    out[existing] = item
+                }
+            } else {
+                out.append(item)
+            }
+            out.sort { $0.candidate.score > $1.candidate.score }
+            if out.count > limit {
+                out.removeLast(out.count - limit)
+            }
+        }
+
         func emit(_ override: Int, _ alt: AltText) {
             var bytes: [UInt8] = []
             var sum = 0.0
+            var singleWordWeight = 0.0
             for k in path.indices {
                 let a = k == override ? alt : alts[k][0]
                 bytes.append(contentsOf: a.text.utf8)
                 sum += log(Double(a.weight) + 1)
+                if isSingleWord {
+                    singleWordWeight = Double(a.weight)
+                }
             }
-            // 折算回「单个词」的权重量级，再扣一条纠错罚分；tierTypo 把
-            // 纠错候选压到正常候选之后，权重只决定纠错行之间的顺序。
             let w = exp(
                 sum - segmentPenalty * Double(path.count) - typoPenalty
-                    + segmentPenalty + touchScores[1][syls]) - 1
+                    + segmentPenalty + totalTouchBonus) - 1
             let text = String(decoding: bytes, as: UTF8.self)
             let bufCode = String(decoding: buf, as: UTF8.self)
-            out = insertCandidate(
-                out,
-                Candidate(
-                    text, buf.count, Int64(tierTypo) << 40 | Int64(clampWeight(w)),
-                    code: bufCode),
-                limit)
+            let candidate = Candidate(
+                text, buf.count, Int64(tierTypo) << 40 | Int64(clampWeight(w)),
+                code: bufCode)
+            insertDetailed(TypoCorrection(
+                candidate: candidate,
+                spatialBonus: totalTouchBonus,
+                isSingleExactWord: isSingleWord,
+                rawWeight: isSingleWord ? singleWordWeight : max(0, w)))
         }
         emit(-1, AltText(text: "", weight: 0))
         for k in path.indices {

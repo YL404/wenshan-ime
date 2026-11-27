@@ -114,13 +114,35 @@ public final class Engine {
     /// 字母键在键区坐标里的矩形，按 a...z 索引。nil 表示没有几何数据
     /// （macOS 硬件键盘或测试），纠错退回不看落点。
     public var keyFrames: [KeyFrame?] = Array(repeating: nil, count: 26)
-    /// 每个字母键按下时的真实落点。键区坐标，nil 表示没记录。
+    /// 每个字母键最近一次按下时的真实落点（兼容旧调用和测试）。
     public var touchPoints: [KeyPoint?] = Array(repeating: nil, count: 26)
+    /// 与当前 buf 一一对应的真实触点坐标，同字母连打不会互相覆盖。
+    var bufTouchPoints: [KeyPoint?] = []
+    /// 紧接下一次 type() 消费的触点。
+    private var pendingTouchPoint: (letter: UInt8, point: KeyPoint)?
+    /// 可选的 26 键盲打热区校准（仅 iOS 挂载，macOS 保持 nil）。
+    var touchCalibration: TouchCalibration?
+
+    /// 挂上本地盲打热区校准模型。
+    public func setTouchCalibration(_ cal: TouchCalibration) {
+        touchCalibration = cal
+    }
+
+    /// 返回经过盲打热区校准的有效键心；未挂载校准时退回矩形中心。
+    public func calibratedCenter(for letter: UInt8, frame: KeyFrame) -> KeyPoint {
+        touchCalibration?.effectiveCenter(for: letter, frame: frame)
+            ?? KeyPoint(x: frame.centerX, y: frame.centerY)
+    }
 
     /// 按下字母键时记下真实落点，供纠错比较「按到的键」和「想打的键」。
     public func setTouchPoint(_ letter: UInt8, _ point: KeyPoint?) {
         guard let index = letterIndex(letter) else { return }
         touchPoints[index] = point
+        if let point {
+            pendingTouchPoint = (letter, point)
+        } else {
+            pendingTouchPoint = nil
+        }
     }
 
     /// 注册 26 个字母键的几何。布局变化后由平台壳整体重设。
@@ -129,35 +151,54 @@ public final class Engine {
         while keyFrames.count < 26 { keyFrames.append(nil) }
     }
 
-    /// 纠错替换 from → to 时，落点离 to 的键心比离 from 更近就加分。
-    /// 分数只影响纠错候选之间的先后，不越过正常候选。
+    /// 纠错替换 from → to 时，按落点朝目标键方向的归一化投影计算接近度加分。
+    /// 即使落点仍在 pressed 键帽内、但明显贴近 target 边界，也能给出正向加权；
+    /// 落在键心或反方向边缘时返回 0。
     public func typoBonus(_ from: UInt8, _ to: UInt8) -> Double {
-        guard let fi = letterIndex(from), let ti = letterIndex(to),
-              let point = touchPoints[fi],
-              let pressed = keyFrames[fi], let target = keyFrames[ti]
-        else { return 0 }
-        func distance(_ a: KeyPoint, _ b: KeyFrame) -> Double {
-            let dx = a.x - b.centerX
-            let dy = a.y - b.centerY
-            return (dx * dx + dy * dy).squareRoot()
-        }
-        let toPressed = distance(point, pressed)
-        let toTarget = distance(point, target)
-        let width = max(pressed.width, 1)
-        return min(4, max(0, (toPressed - toTarget) / width * 4))
+        typoBonus(at: nil, from: from, to: to)
     }
 
-    /// 词频、自造词或短语文件被别的进程改过或删掉时（主 App 清空学习记录、
-    /// 用户手动删文件、另一个键盘进程写过），丢掉内存里的副本重新读盘，
-    /// 否则下次写盘会把已清空的内容原样写回去。磁盘为准：未落盘的改动不保留，
-    /// 调用方应在会话之间（已经 save 过之后）调用。
+    func typoBonus(at pos: Int?, from: UInt8, to: UInt8) -> Double {
+        guard let fi = letterIndex(from), let ti = letterIndex(to),
+              let pressed = keyFrames[fi], let target = keyFrames[ti]
+        else { return 0 }
+        let point: KeyPoint?
+        if let pos, bufTouchPoints.indices.contains(pos), let posPoint = bufTouchPoints[pos] {
+            point = posPoint
+        } else {
+            point = touchPoints[fi]
+        }
+        guard let point else { return 0 }
+
+        let cPressed = calibratedCenter(for: from, frame: pressed)
+        let cTarget = calibratedCenter(for: to, frame: target)
+        let vx = cTarget.x - cPressed.x
+        let vy = cTarget.y - cPressed.y
+        let pitchSq = vx * vx + vy * vy
+        guard pitchSq > 1 else { return 0 }
+
+        let dx = point.x - cPressed.x
+        let dy = point.y - cPressed.y
+        // 沿 pressed -> target 方向的归一化投影：0 在原键心，0.5 在两键交界，1.0 在目标键心。
+        let proj = (dx * vx + dy * vy) / pitchSq
+        // 垂直于连线的偏移比例：过滤偏离目标方向的斜向落点。
+        let perp = abs(dx * vy - dy * vx) / pitchSq
+        guard proj > 0.12, perp < 0.72 else { return 0 }
+
+        let aligned = min(1.0, (proj - 0.12) / 0.58)
+        let lateralFactor = max(0.0, 1.0 - perp / 0.72)
+        return aligned * lateralFactor * 6.0
+    }
+
+    /// 词频、自造词、短语或热区校准文件被别的进程改过或删掉时重新读盘。
     public func reloadIfChangedOnDisk() {
         if let f = freq, f.changedOnDisk { freq = Freq.load(f.path) }
         if let u = user, u.changedOnDisk { user = UserDict.load(u.path) }
         if let p = phrases, p.changedOnDisk { phrases = UserDict.load(p.path) }
+        if let c = touchCalibration, c.changedOnDisk { touchCalibration = TouchCalibration.load(c.path) }
     }
 
-    /// 把用户词频和自造词写回磁盘。force 为 false 时词频攒够次数才写，
+    /// 把用户词频、自造词和热区校准写回磁盘。force 为 false 时攒够次数才写，
     /// force 为 true 时只要有改动就写。
     public func save(force: Bool) throws {
         var firstError: Error?
@@ -170,6 +211,13 @@ public final class Engine {
         }
         do {
             try user?.save()
+        } catch {
+            if firstError == nil { firstError = error }
+        }
+        do {
+            if force || (touchCalibration?.due() ?? false) {
+                try touchCalibration?.save()
+            }
         } catch {
             if firstError == nil { firstError = error }
         }
@@ -199,6 +247,15 @@ public final class Engine {
             englishQuery = false
         }
         buf.append(ch)
+        let lower = (ch >= UInt8(ascii: "A") && ch <= UInt8(ascii: "Z"))
+            ? ch + (UInt8(ascii: "a") - UInt8(ascii: "A"))
+            : ch
+        if let pending = pendingTouchPoint, pending.letter == lower {
+            bufTouchPoints.append(pending.point)
+            pendingTouchPoint = nil
+        } else {
+            bufTouchPoints.append(nil)
+        }
         refresh()
         return true
     }
@@ -207,6 +264,7 @@ public final class Engine {
     public func backspace() -> Bool {
         guard !buf.isEmpty else { return false }
         buf.removeLast()
+        if !bufTouchPoints.isEmpty { bufTouchPoints.removeLast() }
         if buf.isEmpty { afterDigit = false }
         refresh()
         return true
@@ -217,7 +275,9 @@ public final class Engine {
     public func backspaceSyllable() -> Bool {
         guard !buf.isEmpty else { return false }
         let drop = buf.count % 2 == 0 ? 2 : 1
-        buf.removeLast(min(drop, buf.count))
+        let actual = min(drop, buf.count)
+        buf.removeLast(actual)
+        bufTouchPoints.removeLast(min(actual, bufTouchPoints.count))
         if buf.isEmpty { afterDigit = false }
         refresh()
         return true
@@ -226,6 +286,8 @@ public final class Engine {
     /// 清空缓冲和这一轮的自造词学习状态。
     public func reset() {
         buf.removeAll(keepingCapacity: true)
+        bufTouchPoints.removeAll(keepingCapacity: true)
+        pendingTouchPoint = nil
         stream = []
         limit = 0
         exhausted = false
@@ -355,7 +417,29 @@ public final class Engine {
         } else {
             sessionValid = false
         }
+        // 确认选中非纠错、整段命中的正常中文词时，把这组落点喂给盲打热区校准。
+        if pick == nil,
+           c.score >> 40 != Int64(tierTypo),
+           c.score >> 40 != Int64(tierEnglishRaw),
+           consumedFullBuf,
+           let cal = touchCalibration,
+           bufTouchPoints.count == buf.count
+        {
+            for k in 0..<used {
+                let rawCh = buf[k]
+                let lower = (rawCh >= UInt8(ascii: "A") && rawCh <= UInt8(ascii: "Z"))
+                    ? rawCh + (UInt8(ascii: "a") - UInt8(ascii: "A"))
+                    : rawCh
+                if let pt = bufTouchPoints[k],
+                   let li = letterIndex(lower),
+                   let frame = keyFrames[li]
+                {
+                    cal.record(letter: lower, point: pt, frame: frame)
+                }
+            }
+        }
         buf.removeFirst(used)
+        bufTouchPoints.removeFirst(min(used, bufTouchPoints.count))
         if buf.isEmpty {
             if singles >= 2 && pickedCode.count >= 4 {
                 let cStr = String(decoding: pickedCode, as: UTF8.self)
@@ -460,7 +544,17 @@ public final class Engine {
         normal = mergeCandidates(normal, mixed, limit)
         self.limit = limit
         exhausted = normal.count < limit
-        if exhausted {
+        var promotedTexts = Set<String>()
+        if hasTouchGeometry, buf.count >= 2, buf.count % 2 == 0 {
+            let detailed = detailedCorrections(buf, normal)
+            promotedTexts = promoteHighConfidenceTouchCorrections(
+                into: &normal, from: detailed, topChinese: topChinese)
+            if exhausted {
+                for item in detailed where !promotedTexts.contains(item.candidate.text) {
+                    normal.append(item.candidate)
+                }
+            }
+        } else if exhausted {
             normal.append(contentsOf: corrections(buf, normal))
         }
         stream = englishCandidates(
@@ -719,28 +813,86 @@ public final class Engine {
 
     /// 纠错候选，按文本去掉正常段里已有的词。只在正常段到底后调用。
     func corrections(_ buf: [UInt8], _ normal: [Candidate]) -> [Candidate] {
+        detailedCorrections(buf, normal).map(\.candidate)
+    }
+
+    func detailedCorrections(_ buf: [UInt8], _ normal: [Candidate]) -> [TypoCorrection] {
         guard let dict else { return [] }
-        let bonus = hasTouchGeometry ? typoBonus : nil
-        var corrs = dict.corrections(buf, maxCorrections, touchBonus: bonus)
+        let bonus: ((Int, UInt8, UInt8) -> Double)? = hasTouchGeometry
+            ? { [self] pos, from, to in self.typoBonus(at: pos, from: from, to: to) }
+            : nil
+        var corrs = dict.correctionsDetailed(buf, maxCorrections, touchBonus: bonus)
         if let alt = umlautVariant(buf) {
-            corrs = mergeCandidates(
-                corrs, dict.corrections(alt, maxCorrections, touchBonus: bonus), maxCorrections)
+            let altCorrs = dict.correctionsDetailed(alt, maxCorrections, touchBonus: bonus)
+            for item in altCorrs {
+                if let idx = corrs.firstIndex(where: { $0.candidate.text == item.candidate.text }) {
+                    if item.candidate.score > corrs[idx].candidate.score {
+                        corrs[idx] = item
+                    }
+                } else {
+                    corrs.append(item)
+                }
+            }
+            corrs.sort { $0.candidate.score > $1.candidate.score }
+            if corrs.count > maxCorrections {
+                corrs.removeLast(corrs.count - maxCorrections)
+            }
         }
-        var out: [Candidate] = []
-        for c in corrs where !hasText(normal, c.text) && !hasText(out, c.text) {
-            out.append(c)
+        var out: [TypoCorrection] = []
+        for item in corrs
+        where !hasText(normal, item.candidate.text)
+            && !out.contains(where: { $0.candidate.text == item.candidate.text })
+        {
+            out.append(item)
         }
         return out
     }
 
-    /// 几何全齐、且这串缓冲里的字母都有落点时，纠错才按落点加权。
-    /// 只按本次缓冲判断：没碰过的键不该让整句纠错退回不加权。
-    private var hasTouchGeometry: Bool {
-        keyFrames.allSatisfy { $0 != nil }
-            && buf.allSatisfy { letter in
-                guard let index = letterIndex(letter) else { return true }
-                return touchPoints[index] != nil
+    /// 触点明显贴近邻键边界且纠错结果是高频整词时，将其提到候选条前排（第 1 或第 2 位），
+    /// 避免在双拼下被生僻合法音节压到翻页之后。
+    private func promoteHighConfidenceTouchCorrections(
+        into normal: inout [Candidate],
+        from detailed: [TypoCorrection],
+        topChinese: Candidate?
+    ) -> Set<String> {
+        guard let best = detailed.first,
+              best.isSingleExactWord,
+              best.spatialBonus >= 2.2
+        else { return [] }
+
+        let topTier = topChinese.map { $0.score >> 40 } ?? -1
+        let topWeight = Double(topChinese.map { $0.score & ((1 << 40) - 1) } ?? 0)
+        let hasExactNormal = topTier >= Int64(tierExact)
+
+        let insertAt: Int?
+        if !hasExactNormal {
+            if best.spatialBonus >= 2.6 && best.rawWeight >= 1000 && (topChinese == nil || topChinese!.codeLen < buf.count || best.rawWeight > topWeight * 3) {
+                insertAt = 0
+            } else if best.rawWeight >= 300 {
+                insertAt = min(1, normal.count)
+            } else {
+                insertAt = nil
             }
+        } else if best.spatialBonus >= 2.6 && best.rawWeight > max(500, topWeight * 3) {
+            // 原键本身已经命中真词时不抢首位，放到第 2 位供用户一眼点选。
+            insertAt = min(1, normal.count)
+        } else {
+            insertAt = nil
+        }
+
+        guard let at = insertAt else { return [] }
+        normal.insert(best.candidate, at: at)
+        return [best.candidate.text]
+    }
+
+    /// 几何全齐、且当前缓冲至少有一个有效落点时启用触点加权。
+    private var hasTouchGeometry: Bool {
+        guard keyFrames.allSatisfy({ $0 != nil }) else { return false }
+        if bufTouchPoints.contains(where: { $0 != nil }) { return true }
+        return !buf.isEmpty && buf.allSatisfy { letter in
+            guard let index = letterIndex(letter) else { return true }
+            return touchPoints[index] != nil
+        }
     }
 
     /// 收集一种拼写下的正常候选，最多 limit 个。

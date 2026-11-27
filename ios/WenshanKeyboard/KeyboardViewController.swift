@@ -252,6 +252,9 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         keyGrid.delegate = self
+        keyGrid.calibratedCenterProvider = { [weak self] letter, rect in
+            self?.model.calibratedCenter(for: letter, in: rect) ?? CGPoint(x: rect.midX, y: rect.midY)
+        }
 
         root.axis = .vertical
         root.spacing = metrics.gap

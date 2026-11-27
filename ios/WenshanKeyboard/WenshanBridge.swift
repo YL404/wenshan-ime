@@ -73,6 +73,8 @@ final class WenshanBridge {
                     UserDict.load(dataDirectory.appendingPathComponent("userdict.tsv").path))
                 eng.setPhrases(
                     UserDict.load(dataDirectory.appendingPathComponent("phrases.tsv").path))
+                eng.setTouchCalibration(
+                    TouchCalibration.load(dataDirectory.appendingPathComponent("touch_calibration.json").path))
             }
             session = sess
             engine = eng
@@ -144,6 +146,10 @@ final class WenshanBridge {
     func setKeyFrames(_ frames: [KeyFrame?]) { engine?.setKeyFrames(frames) }
     func setTouchPoint(_ letter: UInt8, _ point: KeyPoint) {
         engine?.setTouchPoint(letter, point)
+    }
+    func calibratedCenter(for letter: UInt8, frame: KeyFrame) -> KeyPoint {
+        engine?.calibratedCenter(for: letter, frame: frame)
+            ?? KeyPoint(x: frame.centerX, y: frame.centerY)
     }
     func editorDidChange() { session?.editorDidChange() }
 

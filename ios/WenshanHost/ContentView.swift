@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var freqCount = 0
     @State private var userCount = 0
     @State private var phraseCount = 0
+    @State private var calibratedKeyCount = 0
     @State private var showClearConfirmation = false
     @State private var defaultMode = KeyboardSettings.defaultMode
     @State private var rememberMode = KeyboardSettings.rememberMode
@@ -31,11 +32,15 @@ struct ContentView: View {
                     Text(dataStatus)
                         .foregroundStyle(.secondary)
                     Text("词频 \(freqCount) 条 · 自造词 \(userCount) 条 · 短语 \(phraseCount) 条")
+                    if calibratedKeyCount > 0 {
+                        Text("盲打热区已校准 \(calibratedKeyCount)/26 键")
+                            .foregroundStyle(.secondary)
+                    }
                     Button("刷新统计") { refreshData() }
                     Button("清空学习记录", role: .destructive) {
                         showClearConfirmation = true
                     }
-                    .disabled(freqCount == 0 && userCount == 0)
+                    .disabled(freqCount == 0 && userCount == 0 && calibratedKeyCount == 0)
                 } header: {
                     Text("用户数据")
                 } footer: {
@@ -134,7 +139,7 @@ struct ContentView: View {
             .confirmationDialog("清空本机学习记录？", isPresented: $showClearConfirmation) {
                 Button("清空", role: .destructive) { clearLearning() }
             } message: {
-                Text("会删除词频和自造词，不影响词表与短语。")
+                Text("会删除词频、自造词和盲打热区校准，不影响词表与短语。")
             }
         }
     }
@@ -145,6 +150,7 @@ struct ContentView: View {
             freqCount = 0
             userCount = 0
             phraseCount = 0
+            calibratedKeyCount = 0
             return
         }
         let fm = FileManager.default
@@ -153,6 +159,16 @@ struct ContentView: View {
         freqCount = lineCount(directory.appendingPathComponent("freq.tsv"))
         userCount = lineCount(directory.appendingPathComponent("userdict.tsv"))
         phraseCount = lineCount(directory.appendingPathComponent("phrases.tsv"))
+        calibratedKeyCount = calibratedCount(directory.appendingPathComponent("touch_calibration.json"))
+    }
+
+    private func calibratedCount(_ url: URL) -> Int {
+        struct Entry: Decodable { let count: Int }
+        struct Snapshot: Decodable { let perKey: [String: Entry] }
+        guard let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(Snapshot.self, from: data)
+        else { return 0 }
+        return snap.perKey.values.filter { $0.count >= 4 }.count
     }
 
     private func lineCount(_ url: URL) -> Int {
@@ -165,6 +181,7 @@ struct ContentView: View {
         let fm = FileManager.default
         try? fm.removeItem(at: directory.appendingPathComponent("freq.tsv"))
         try? fm.removeItem(at: directory.appendingPathComponent("userdict.tsv"))
+        try? fm.removeItem(at: directory.appendingPathComponent("touch_calibration.json"))
         refreshData()
     }
 
