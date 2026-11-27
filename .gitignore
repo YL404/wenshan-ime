@@ -9,8 +9,9 @@ ios/Wenshan.xcodeproj/
 ios/WenshanHost/Info.plist
 ios/WenshanKeyboard/Info.plist
 
-# 本地 agent skill 软链，指向本机路径
-.agents/
+# 本地 agent 配置，保留项目 skills
+.agents/*
+!.agents/skills/
 
 # Swift Package 构建产物
 swift/.build/
