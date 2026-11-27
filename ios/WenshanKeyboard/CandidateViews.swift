@@ -151,6 +151,14 @@ final class CandidateBar: UIView {
     var onExpand: (() -> Void)?
     var onDismiss: (() -> Void)?
 
+    private struct RescuableTap {
+        let index: Int
+        let title: String
+        let startOffsetX: CGFloat
+        let startedAt: TimeInterval
+        let epoch: UInt64
+    }
+
     private let collectionView: CandidateCollectionView
     private let layout = UICollectionViewFlowLayout()
     private let expandButton = UIButton(type: .system)
@@ -163,6 +171,8 @@ final class CandidateBar: UIView {
     private var hasMoreCandidates = false
     private var isLoadingMore = false
     private var laidOutSize: CGSize = .zero
+    private var candidateEpoch: UInt64 = 0
+    private var rescuableTap: RescuableTap?
     var font = UIFont.systemFont(ofSize: 20)
 
     override init(frame: CGRect) {
@@ -194,6 +204,9 @@ final class CandidateBar: UIView {
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.accessibilityIdentifier = "candidates"
+        collectionView.onTouchDown = { [weak self] point in
+            self?.handleCandidateTouchDown(at: point)
+        }
 
         emptyLabel.text = "无候选"
         emptyLabel.font = .systemFont(ofSize: 13)
@@ -265,6 +278,8 @@ final class CandidateBar: UIView {
         expandButton.isEnabled = !candidates.isEmpty
         expandButton.alpha = candidates.isEmpty ? 0.4 : 1
         guard changed else { return }
+        candidateEpoch &+= 1
+        rescuableTap = nil
         self.candidates = candidates
         hasMoreCandidates = hasMore
         cachedWidths = candidates.enumerated().map { measureWidth(for: $0.element, isFirst: $0.offset == 0) }
@@ -273,7 +288,6 @@ final class CandidateBar: UIView {
         if !candidates.isEmpty {
             collectionView.setContentOffset(.zero, animated: false)
         }
-        collectionView.layoutIfNeeded()
         loadMoreIfNeeded()
     }
 
@@ -330,7 +344,10 @@ final class CandidateBar: UIView {
         else { return }
 
         let visibleRight = collectionView.contentOffset.x + collectionView.bounds.width
-        var contentWidth = collectionView.collectionViewLayout.collectionViewContentSize.width
+        let cachedTotal = cachedWidths.reduce(0, +)
+            + CGFloat(max(0, cachedWidths.count - 1)) * layout.minimumLineSpacing
+            + layout.sectionInset.left + layout.sectionInset.right
+        var contentWidth = max(cachedTotal, collectionView.collectionViewLayout.collectionViewContentSize.width)
         guard visibleRight >= contentWidth - 180 else { return }
 
         isLoadingMore = true
@@ -387,11 +404,83 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
         return CGSize(width: width, height: max(30, height))
     }
 
+    private func handleCandidateTouchDown(at point: CGPoint) {
+        if collectionView.isDecelerating {
+            collectionView.setContentOffset(collectionView.contentOffset, animated: false)
+        }
+        guard let index = candidateIndex(near: point),
+              candidates.indices.contains(index)
+        else {
+            rescuableTap = nil
+            return
+        }
+        rescuableTap = RescuableTap(
+            index: index,
+            title: candidates[index],
+            startOffsetX: collectionView.contentOffset.x,
+            startedAt: ProcessInfo.processInfo.systemUptime,
+            epoch: candidateEpoch)
+    }
+
+    private func candidateIndex(near point: CGPoint) -> Int? {
+        if let path = collectionView.indexPathForItem(at: point) {
+            return path.item
+        }
+        var best: Int?
+        var bestDx: CGFloat = 10
+        for cell in collectionView.visibleCells {
+            guard let path = collectionView.indexPath(for: cell) else { continue }
+            let dx: CGFloat
+            if point.x < cell.frame.minX {
+                dx = cell.frame.minX - point.x
+            } else if point.x > cell.frame.maxX {
+                dx = point.x - cell.frame.maxX
+            } else {
+                dx = 0
+            }
+            if dx < bestDx {
+                bestDx = dx
+                best = path.item
+            }
+        }
+        return best
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         loadMoreIfNeeded()
+        if let tap = rescuableTap, abs(scrollView.contentOffset.x - tap.startOffsetX) >= 12 {
+            rescuableTap = nil
+        }
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard let tap = rescuableTap else { return }
+        rescuableTap = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - tap.startedAt
+        let offsetDelta = abs(scrollView.contentOffset.x - tap.startOffsetX)
+        let panTransX = abs(scrollView.panGestureRecognizer.translation(in: self).x)
+        let panVelX = abs(scrollView.panGestureRecognizer.velocity(in: self).x)
+        if tap.epoch == candidateEpoch,
+           elapsed < 0.28,
+           offsetDelta < 12,
+           panTransX < 14,
+           (!decelerate || panVelX < 160),
+           candidates.indices.contains(tap.index),
+           candidates[tap.index] == tap.title {
+            if decelerate {
+                scrollView.setContentOffset(CGPoint(x: tap.startOffsetX, y: 0), animated: false)
+            }
+            onSelect?(tap.index)
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        rescuableTap = nil
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        rescuableTap = nil
         onSelect?(indexPath.item)
     }
 
@@ -422,6 +511,15 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
 }
 
 private final class CandidateCollectionView: UICollectionView {
+    var onTouchDown: ((CGPoint) -> Void)?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let touch = touches.first {
+            onTouchDown?(touch.location(in: self))
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
     override func touchesShouldCancel(in view: UIView) -> Bool {
         true
     }

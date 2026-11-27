@@ -227,6 +227,13 @@ final class KeyboardModel {
         return outcome.consumed ? apply(outcome) : .deleteBackward
     }
 
+    /// 删除键左滑（组合态）：清空当前整段未上屏编码。
+    func clearPreedit() -> KeyboardOutcome {
+        guard phase == .ready else { return .idle }
+        let outcome = bridge.escape()
+        return outcome.consumed ? apply(outcome) : .idle
+    }
+
     /// 选中当前页第 i 个候选并上屏。
     func select(_ index: Int) -> KeyboardOutcome {
         guard phase == .ready else { return .idle }

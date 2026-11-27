@@ -5,7 +5,7 @@ import WenshanCore
 private let keyboardLog = Logger(subsystem: "im.wenshan.ios.keyboard", category: "lifecycle")
 
 /// 键盘扩展入口：生命周期、布局、渲染和按键动作分发。输入语义在 KeyboardModel，
-/// 键区怎么排在 KeyRowsBuilder，往宿主正文写东西在 DocumentWriter。
+/// 键区触摸和几何在 KeyGridView，往宿主正文写东西在 DocumentWriter。
 final class KeyboardViewController: UIInputViewController {
     /// 盖在键区上的面板，同一时间最多一个。
     private enum Overlay {
@@ -21,11 +21,9 @@ final class KeyboardViewController: UIInputViewController {
     private let candidatePanel = CandidatePanel()
     private let symbolPanel = SymbolPanelView()
     private let topBar = UIView()
-    private let keyboardStack = UIStackView()
+    private let keyGrid = KeyGridView()
     private let root = UIStackView()
     private let keyPreview = KeyPreviewView()
-    private let keyEvents = KeyEventQueue()
-    private let cursorPan = CursorPanGestureRecognizer()
     private var keyFeedback = UIImpactFeedbackGenerator(style: .medium)
     private let selectionFeedback = UISelectionFeedbackGenerator()
     private var keyFeedbackStyle: UIImpactFeedbackGenerator.FeedbackStyle = .medium
@@ -35,16 +33,11 @@ final class KeyboardViewController: UIInputViewController {
     private var topBarHeightConstraint: NSLayoutConstraint!
     private var metrics = KeyboardMetrics.make(screen: .zero, width: 0, isPad: false, isFloating: false)
 
-    private var keys = KeyRows()
-    private weak var previewedButton: KeyButton?
     private var layer: KeyboardLayer = .letters
     private var overlay: Overlay = .none
     private var candidatePanelItems: [String] = []
-    private var cursorDragLastStep = 0
-    private var spaceCursorDragReady = false
     private var lastChinesePunctTap: (at: TimeInterval, text: String)?
 
-    private static let cursorDragStep: CGFloat = 8
     private static let punctuationDoubleTapWindow: TimeInterval = 0.35
 
     override func loadView() {
@@ -52,6 +45,7 @@ final class KeyboardViewController: UIInputViewController {
         let inputView = KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
         inputView.allowsSelfSizing = false
         inputView.candidateBar = candidateBar
+        inputView.keyGrid = keyGrid
         inputView.topBar = topBar
         inputView.rootView = root
         view = inputView
@@ -89,10 +83,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         setOverlay(.none)
         lastChinesePunctTap = nil
-        spaceCursorDragReady = false
         layer = .letters
-        renderKeyboardRows()
-        registerKeyGeometry()
+        configureKeyGrid()
         render()
         diagnostic.log("keyboard_shown", memory: true)
         diagnostic.log("focus_in", memory: true)
@@ -101,13 +93,12 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         keyboardLog.info("viewWillDisappear")
         super.viewWillDisappear(animated)
+        keyGrid.cancelAllTouches()
         model.flush()
         model.reset()
         writer.clearMarkedText()
-        hidePreview()
-        keyEvents.reset()
+        keyPreview.hide()
         lastChinesePunctTap = nil
-        spaceCursorDragReady = false
         setOverlay(.none)
         candidateBar.setCandidates([])
         diagnostic.log("keyboard_hidden", memory: true)
@@ -120,13 +111,13 @@ final class KeyboardViewController: UIInputViewController {
         super.willTransition(to: newCollection, with: coordinator)
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             self?.traitsDidChange()
-            self?.registerKeyGeometry()
         }
     }
 
     private func traitsDidChange() {
         candidateBar.setCandidateFont(currentCandidateFont())
         candidatePanel.setFont(currentCandidateFont())
+        keyGrid.refreshAppearance()
         updateKeys()
     }
 
@@ -167,7 +158,6 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateMetrics()
-        registerKeyGeometry()
     }
 
     /// 宿主改了正文或光标（点到别处、粘贴、App 自己改内容）：只在组合态重置，
@@ -261,36 +251,16 @@ final class KeyboardViewController: UIInputViewController {
             self?.dismissOverlay(.symbols)
         }
 
-        keyboardStack.axis = .vertical
-        keyboardStack.spacing = metrics.gap
-        keyboardStack.distribution = .fillEqually
-        keyboardStack.alignment = .fill
-        keyboardStack.translatesAutoresizingMaskIntoConstraints = false
-
-        cursorPan.maximumNumberOfTouches = 1
-        cursorPan.minimumNumberOfTouches = 1
-        cursorPan.delaysTouchesBegan = false
-        cursorPan.delaysTouchesEnded = false
-        cursorPan.cancelsTouchesInView = true
-        cursorPan.delegate = self
-        cursorPan.requiredHorizontalDistance = { [weak self] in
-            self?.spaceCursorDragReady == true ? 4 : 18
-        }
-        cursorPan.isDirectionGateRelaxed = { [weak self] in
-            self?.spaceCursorDragReady == true
-        }
-        cursorPan.addTarget(self, action: #selector(handleCursorPan(_:)))
-        keyboardStack.addGestureRecognizer(cursorPan)
+        keyGrid.delegate = self
 
         root.axis = .vertical
         root.spacing = metrics.gap
         root.alignment = .fill
         root.translatesAutoresizingMaskIntoConstraints = false
         root.addArrangedSubview(topBar)
-        root.addArrangedSubview(keyboardStack)
+        root.addArrangedSubview(keyGrid)
         view.backgroundColor = .clear
         topBar.backgroundColor = .clear
-        keyboardStack.backgroundColor = .clear
         view.addSubview(root)
         view.addSubview(candidatePanel)
         view.addSubview(symbolPanel)
@@ -302,18 +272,18 @@ final class KeyboardViewController: UIInputViewController {
             root.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
             root.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
 
-            candidatePanel.leadingAnchor.constraint(equalTo: keyboardStack.leadingAnchor),
-            candidatePanel.trailingAnchor.constraint(equalTo: keyboardStack.trailingAnchor),
-            candidatePanel.topAnchor.constraint(equalTo: keyboardStack.topAnchor),
-            candidatePanel.bottomAnchor.constraint(equalTo: keyboardStack.bottomAnchor),
+            candidatePanel.leadingAnchor.constraint(equalTo: keyGrid.leadingAnchor),
+            candidatePanel.trailingAnchor.constraint(equalTo: keyGrid.trailingAnchor),
+            candidatePanel.topAnchor.constraint(equalTo: keyGrid.topAnchor),
+            candidatePanel.bottomAnchor.constraint(equalTo: keyGrid.bottomAnchor),
 
-            symbolPanel.leadingAnchor.constraint(equalTo: keyboardStack.leadingAnchor),
-            symbolPanel.trailingAnchor.constraint(equalTo: keyboardStack.trailingAnchor),
-            symbolPanel.topAnchor.constraint(equalTo: keyboardStack.topAnchor),
-            symbolPanel.bottomAnchor.constraint(equalTo: keyboardStack.bottomAnchor),
+            symbolPanel.leadingAnchor.constraint(equalTo: keyGrid.leadingAnchor),
+            symbolPanel.trailingAnchor.constraint(equalTo: keyGrid.trailingAnchor),
+            symbolPanel.topAnchor.constraint(equalTo: keyGrid.topAnchor),
+            symbolPanel.bottomAnchor.constraint(equalTo: keyGrid.bottomAnchor),
         ])
 
-        renderKeyboardRows()
+        configureKeyGrid()
     }
 
     private func currentMetrics() -> KeyboardMetrics {
@@ -337,10 +307,9 @@ final class KeyboardViewController: UIInputViewController {
         heightConstraint.constant = next.totalHeight
         topBarHeightConstraint.constant = next.candidateHeight
         root.spacing = next.gap
-        keyboardStack.spacing = next.gap
         candidateBar.setCandidateFont(currentCandidateFont())
         candidatePanel.setFont(currentCandidateFont())
-        renderKeyboardRows()
+        configureKeyGrid()
         view.setNeedsLayout()
     }
 
@@ -352,56 +321,18 @@ final class KeyboardViewController: UIInputViewController {
         return .systemFont(ofSize: size)
     }
 
-    /// 按当前页重建键区。只在切页/换方向时调用，不在每次按键时调用。
-    private func renderKeyboardRows() {
-        keyboardStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        hidePreview()
-        keys = KeyRowsBuilder(
+    private func configureKeyGrid() {
+        keyGrid.configure(
+            layer: layer,
             metrics: metrics,
-            showsGlobeKey: needsInputModeSwitchKey,
-            keyEvents: keyEvents,
-            host: self
-        ).build(layer)
-        keys.rows.forEach(keyboardStack.addArrangedSubview)
-        for button in allKeyButtons(in: keys.rows) {
-            button.keyArea = keyboardStack
-        }
-    }
-
-    /// 把 26 个字母键的矩形注册给规则层，触点纠错按真实落点加权。
-    private func registerKeyGeometry() {
-        guard layer == .letters, keyboardStack.bounds.width > 0 else { return }
-        var frames: [KeyFrame?] = Array(repeating: nil, count: 26)
-        for button in allKeyButtons(in: keys.rows) {
-            guard let letter = button.keyLetter,
-                  button.bounds.width > 0, button.bounds.height > 0
-            else { continue }
-            let rect = button.convert(button.bounds, to: keyboardStack)
-            frames[Int(letter - UInt8(ascii: "a"))] = KeyFrame(
-                x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
-        }
-        guard frames.allSatisfy({ $0 != nil }) else { return }
-        model.setKeyFrames(frames)
-    }
-
-    /// Z 行字母键包在嵌套堆栈里，递归收集键区里全部 KeyButton。
-    private func allKeyButtons(in views: [UIView]) -> [KeyButton] {
-        var buttons: [KeyButton] = []
-        var stack = views
-        while let current = stack.popLast() {
-            if let button = current as? KeyButton {
-                buttons.append(button)
-            } else {
-                stack.append(contentsOf: current.subviews)
-            }
-        }
-        return buttons
+            showsGlobeKey: needsInputModeSwitchKey)
+        updateKeys()
     }
 
     private func showLayer(_ next: KeyboardLayer) {
         setOverlay(.none)
         layer = next
-        renderKeyboardRows()
+        configureKeyGrid()
         view.setNeedsLayout()
         render()
     }
@@ -411,6 +342,9 @@ final class KeyboardViewController: UIInputViewController {
     /// 切换盖在键区上的面板：处理显隐、键区交互和旁白焦点。
     private func setOverlay(_ next: Overlay) {
         guard next != overlay else { return }
+        if next != .none {
+            keyGrid.cancelAllTouches()
+        }
         if overlay == .candidates {
             candidatePanel.setCandidates([])
             candidateBar.setExpanded(false)
@@ -420,16 +354,16 @@ final class KeyboardViewController: UIInputViewController {
         symbolPanel.isHidden = next != .symbols
         // 面板不画底板时，把键帽一起隐掉，只留 UIInputView 的系统键盘材质。
         // 键区仍占着布局，收起面板后原位恢复。
-        keyboardStack.alpha = next == .none ? 1 : 0
-        keyboardStack.accessibilityElementsHidden = next != .none
-        keyboardStack.isUserInteractionEnabled = next == .none
+        keyGrid.alpha = next == .none ? 1 : 0
+        keyGrid.accessibilityElementsHidden = next != .none
+        keyGrid.isUserInteractionEnabled = next == .none
         let focus: UIView
         switch next {
         case .candidates:
             candidateBar.setExpanded(true)
             focus = candidatePanel
         case .symbols:
-            hidePreview()
+            keyPreview.hide()
             focus = symbolPanel
         case .none:
             focus = candidateBar.isHidden ? toolbarBar : candidateBar
@@ -508,6 +442,7 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - 按键反馈
 
     private func playKeyFeedback() {
+        UIDevice.current.playInputClick()
         guard hasFullAccess else { return }
         if let intensity = keyFeedbackIntensity {
             keyFeedback.impactOccurred(intensity: intensity)
@@ -521,30 +456,6 @@ final class KeyboardViewController: UIInputViewController {
         guard hasFullAccess else { return }
         selectionFeedback.selectionChanged()
         selectionFeedback.prepare()
-    }
-
-    private func showPreview(for button: KeyButton, pullDown: Bool = false) {
-        guard button.showsPreview, !button.isHidden else { return }
-        let text = (pullDown ? button.pullDownText : nil)
-            ?? button.previewText
-            ?? button.title(for: .normal)
-            ?? ""
-        guard !text.isEmpty else { return }
-        let frame = button.convert(button.bounds, to: view)
-        previewedButton = button
-        keyPreview.show(
-            text: text,
-            keyFrame: frame,
-            font: .systemFont(ofSize: metrics.keyFontSize + 4),
-            highlighted: pullDown,
-            preferAbove: pullDown,
-            in: view)
-    }
-
-    private func hidePreview(for button: KeyButton? = nil) {
-        guard button == nil || previewedButton === button else { return }
-        previewedButton = nil
-        keyPreview.hide()
     }
 
     // MARK: - 引擎和上下文
@@ -614,16 +525,16 @@ final class KeyboardViewController: UIInputViewController {
 
     private func updateKeys() {
         let chinese = model.mode == .chinese
-        keys.shift?.setTitle(model.shift == .locked ? "⇪" : "⇧", for: .normal)
-        keys.shift?.setActive(model.shift.isActive)
-        keys.mode?.setTitle(chinese ? "中" : "英", for: .normal)
-        keys.mode?.accessibilityLabel = chinese ? "中文模式，点击切换英文" : "英文模式，点击切换中文"
-        keys.punctuation?.setTitle(chinese ? "，\n。" : ".\n,", for: .normal)
-        keys.punctuation?.previewText = chinese ? (model.fullWidth ? "，" : ",") : "."
-        keys.punctuation?.accessibilityLabel = chinese ? "逗号，双击句号" : "句号，长按逗号"
-        keys.returnKey?.setTitle(model.returnKeyTitle, for: .normal)
-        keys.returnKey?.accessibilityLabel = model.returnKeyTitle
-        keys.returnKey?.setActive(model.isReturnKeyProminent)
+        keyGrid.updateDynamicStates(
+            shiftTitle: model.shift == .locked ? "⇪" : "⇧",
+            shiftActive: model.shift.isActive,
+            modeTitle: chinese ? "中" : "英",
+            modeAccessibilityLabel: chinese ? "中文模式，点击切换英文" : "英文模式，点击切换中文",
+            punctuationTitle: chinese ? "，\n。" : ".\n,",
+            punctuationPreview: chinese ? (model.fullWidth ? "，" : ",") : ".",
+            punctuationAccessibilityLabel: chinese ? "逗号，双击句号" : "句号，长按逗号",
+            returnTitle: model.returnKeyTitle,
+            returnProminent: model.isReturnKeyProminent)
     }
 
     private func apply(_ outcome: KeyboardOutcome, renderNow: Bool = true) {
@@ -658,10 +569,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         render()
     }
-}
 
-extension KeyboardViewController: KeyRowsHost {
-    func perform(_ action: KeyAction) {
+    private func perform(_ action: KeyAction) {
         if action != .punctuateTap {
             lastChinesePunctTap = nil
         }
@@ -684,14 +593,14 @@ extension KeyboardViewController: KeyRowsHost {
             apply(model.backspace())
         case .backspaceSyllable:
             apply(model.backspaceSyllable())
+        case .clearPreedit:
+            apply(model.clearPreedit())
         case .deleteBackward(let times):
             delete(times: times)
         case .moveCursor(let steps):
             guard steps != 0 else { return }
             writer.clearRecentOwnEdit()
             writer.moveCursor(by: steps)
-        case .cursorDrag:
-            break
         case .shift:
             model.shiftTapped()
             render()
@@ -709,50 +618,6 @@ extension KeyboardViewController: KeyRowsHost {
             setOverlay(.symbols)
         case .nextInputMode:
             advanceToNextInputMode()
-        }
-    }
-
-    func performLongPress(_ action: KeyAction) -> Bool {
-        switch action {
-        case .punctuate(","):
-            guard model.mode == .english else { return false }
-        case .newline:
-            // 组合态回车是「确认」，默认回车键本来就换行，这两种情况长按不另做事。
-            guard !model.isComposing, model.returnKeyType != .default else { return false }
-        case .cursorDrag:
-            // 组合态空格是上屏首选，不拖光标。
-            guard !model.isComposing else { return false }
-            spaceCursorDragReady = true
-            return true
-        default:
-            break
-        }
-        perform(action)
-        return true
-    }
-
-    func keyPressChanged(_ key: KeyButton, pressed: Bool) {
-        if pressed {
-            if let letter = key.keyLetter, let point = key.touchPoint {
-                model.setTouchPoint(letter, point)
-            }
-            playKeyFeedback()
-            showPreview(for: key)
-        } else {
-            if key.accessibilityIdentifier == "key_space" {
-                spaceCursorDragReady = false
-            }
-            hidePreview(for: key)
-        }
-    }
-
-    func keyPullDownChanged(_ key: KeyButton, active: Bool) {
-        if active {
-            lastChinesePunctTap = nil
-            playSelectionFeedback()
-            showPreview(for: key, pullDown: true)
-        } else if previewedButton === key {
-            showPreview(for: key, pullDown: false)
         }
     }
 
@@ -783,74 +648,81 @@ extension KeyboardViewController: KeyRowsHost {
             lastChinesePunctTap = nil
         }
     }
+}
 
-    private func cancelActiveKeyInteractions() {
-        for button in allKeyButtons(in: keys.rows) {
-            button.cancelInteraction()
-        }
-        hidePreview()
+extension KeyboardViewController: KeyGridDelegate {
+    var isComposing: Bool { model.isComposing }
+    var isChineseMode: Bool { model.mode == .chinese }
+    var currentReturnKeyType: UIReturnKeyType { model.returnKeyType }
+
+    func keyGrid(_ grid: KeyGridView, didPerform action: KeyAction) {
+        perform(action)
     }
 
-    @objc private func handleCursorPan(_ recognizer: CursorPanGestureRecognizer) {
-        switch recognizer.state {
-        case .began:
-            cursorDragLastStep = 0
-            lastChinesePunctTap = nil
-            cancelActiveKeyInteractions()
-        case .changed:
-            let dx = recognizer.translation(in: keyboardStack).x
-            let step = Int(dx / Self.cursorDragStep)
-            let delta = step - cursorDragLastStep
-            if delta != 0 {
-                cursorDragLastStep = step
-                perform(.moveCursor(delta))
-            }
-        case .ended, .cancelled, .failed:
-            cursorDragLastStep = 0
-            spaceCursorDragReady = false
-        default:
-            break
-        }
+    func keyGrid(_ grid: KeyGridView, didRecordTouchPoint point: KeyPoint, for letter: UInt8) {
+        model.setTouchPoint(letter, point)
+    }
+
+    func keyGridDidTriggerKeyFeedback(_ grid: KeyGridView) {
+        playKeyFeedback()
+    }
+
+    func keyGridDidTriggerSelectionFeedback(_ grid: KeyGridView) {
+        playSelectionFeedback()
+    }
+
+    func keyGrid(
+        _ grid: KeyGridView,
+        showPreview text: String,
+        forKeyFrame frameInGrid: CGRect,
+        highlighted: Bool,
+        preferAbove: Bool
+    ) {
+        let frameInView = grid.convert(frameInGrid, to: view)
+        keyPreview.show(
+            text: text,
+            keyFrame: frameInView,
+            font: .systemFont(ofSize: metrics.keyFontSize + 4),
+            highlighted: highlighted,
+            preferAbove: preferAbove,
+            in: view)
+    }
+
+    func keyGridHidePreview(_ grid: KeyGridView) {
+        keyPreview.hide()
+    }
+
+    func keyGrid(_ grid: KeyGridView, didUpdateLetterFrames frames: [KeyFrame?]) {
+        model.setKeyFrames(frames)
     }
 }
 
-extension KeyboardViewController: UIGestureRecognizerDelegate {
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard gestureRecognizer === cursorPan else { return true }
-        guard overlay == .none, !model.isComposing else { return false }
-        let point = touch.location(in: keyboardStack)
-        var current = keyboardStack.hitTest(point, with: nil)
-        while let view = current {
-            if view.accessibilityIdentifier == "key_delete" {
-                return false
-            }
-            if view === keyboardStack {
-                break
-            }
-            current = view.superview
-        }
-        return true
-    }
-
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === cursorPan else { return true }
-        guard overlay == .none, !model.isComposing else { return false }
-        return !allKeyButtons(in: keys.rows).contains(where: \.isPullDownActive)
-    }
-}
-
-/// 把顶栏外缘几像素留白的触摸转给候选条滚动，不改变视觉边距。
-private final class KeyboardInputView: UIInputView {
+/// 键盘根视图：
+/// 1. 遵循 `UIInputViewAudioFeedback` 开启系统原生按键音；
+/// 2. 把顶栏外缘和键区外缘的几像素留白触摸分别转给候选条和键区，消除边缘死区。
+private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
     weak var candidateBar: CandidateBar?
+    weak var keyGrid: KeyGridView?
     weak var topBar: UIView?
     weak var rootView: UIView?
 
+    var enableInputClicksWhenVisible: Bool { true }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
-        if (hit == nil || hit === self || hit === rootView || hit === topBar || hit === candidateBar),
-           let candidateBar,
-           let target = candidateBar.edgeScrollTarget(for: convert(point, to: candidateBar)) {
-            return target
+        if hit == nil || hit === self || hit === rootView || hit === topBar || hit === candidateBar {
+            if let candidateBar,
+               let target = candidateBar.edgeScrollTarget(for: convert(point, to: candidateBar)) {
+                return target
+            }
+            if let keyGrid,
+               keyGrid.isUserInteractionEnabled,
+               keyGrid.alpha > 0.01 {
+                let gridPoint = convert(point, to: keyGrid)
+                if keyGrid.point(inside: gridPoint, with: event) {
+                    return keyGrid
+                }
+            }
         }
         return hit
     }

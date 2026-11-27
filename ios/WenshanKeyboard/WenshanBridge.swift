@@ -127,6 +127,10 @@ final class WenshanBridge {
         call(syncContext: false) { $0.backspaceSyllable() }
     }
 
+    func escape() -> BridgeOutcome {
+        call(syncContext: false) { $0.escape() }
+    }
+
     /// 键盘出现时应用本机偏好。这些开关不重建引擎会话。
     func setMode(_ mode: Mode) { session?.setMode(mode) }
     func setCandidatePageSize(_ size: Int) { engine?.pageSize = size }

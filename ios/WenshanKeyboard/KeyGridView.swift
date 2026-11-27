@@ -1,0 +1,882 @@
+import UIKit
+import WenshanCore
+
+/// 键区宿主回调：接收按键动作、落点、触感与气泡预览通知。
+@MainActor
+protocol KeyGridDelegate: AnyObject {
+    var isComposing: Bool { get }
+    var isChineseMode: Bool { get }
+    var currentReturnKeyType: UIReturnKeyType { get }
+    func keyGrid(_ grid: KeyGridView, didPerform action: KeyAction)
+    func keyGrid(_ grid: KeyGridView, didRecordTouchPoint point: KeyPoint, for letter: UInt8)
+    func keyGridDidTriggerKeyFeedback(_ grid: KeyGridView)
+    func keyGridDidTriggerSelectionFeedback(_ grid: KeyGridView)
+    func keyGrid(
+        _ grid: KeyGridView,
+        showPreview text: String,
+        forKeyFrame frameInGrid: CGRect,
+        highlighted: Bool,
+        preferAbove: Bool)
+    func keyGridHidePreview(_ grid: KeyGridView)
+    func keyGrid(_ grid: KeyGridView, didUpdateLetterFrames frames: [KeyFrame?])
+}
+
+/// 统一接管整个键区触摸与渲染的容器：
+/// - 单视图处理全部 `UITouch`，按最近键几何命中，彻底消除键缝和边缘死区；
+/// - 字母、标点、组合态空格在 `touchesBegan` 0ms 即时提交，消除抬手延迟和阻塞队列；
+/// - 多指快打（Rollover）时自动先提交未抬手的延迟键（如上排带下拉数字的字母），顺序不乱；
+/// - 内置组合态字母边界保护、空格键触控板移光标、删除键长按按音节退与左滑清组合。
+final class KeyGridView: UIView {
+    weak var delegate: KeyGridDelegate?
+
+    private struct KeySlot {
+        var row: Int
+        var col: Int
+        var spec: KeySpec
+        var frame: CGRect
+        let view: KeyCapView
+    }
+
+    @MainActor
+    private final class ActiveTouch {
+        let id: ObjectIdentifier
+        let keyIndex: Int
+        let startPoint: CGPoint
+        var committed = false
+        var didLongPress = false
+        var isPullDownActive = false
+        var isTrackpad = false
+        var isDeleteDrag = false
+        var didClearPreeditSwipe = false
+        var trackpadAnchorX: CGFloat = 0
+        var lastDragStep = 0
+        var longPressTimer: Timer?
+        var repeatDelayTimer: Timer?
+        var repeatTimer: Timer?
+
+        init(id: ObjectIdentifier, keyIndex: Int, startPoint: CGPoint) {
+            self.id = id
+            self.keyIndex = keyIndex
+            self.startPoint = startPoint
+        }
+
+        func invalidateTimers() {
+            longPressTimer?.invalidate()
+            longPressTimer = nil
+            repeatDelayTimer?.invalidate()
+            repeatDelayTimer = nil
+            repeatTimer?.invalidate()
+            repeatTimer = nil
+        }
+
+        func invalidateRepeatTimers() {
+            repeatDelayTimer?.invalidate()
+            repeatDelayTimer = nil
+            repeatTimer?.invalidate()
+            repeatTimer = nil
+        }
+    }
+
+    private var metrics = KeyboardMetrics.make(screen: .zero, width: 0, isPad: false, isFloating: false)
+    private var layerKind: KeyboardLayer = .letters
+    private var rowSpecs: [KeyRowSpec] = []
+    private var slots: [KeySlot] = []
+    private var rowRanges: [Range<Int>] = []
+    private var activeTouches: [ActiveTouch] = []
+    private var previewTouchID: ObjectIdentifier?
+    private var trackpadActive = false
+    private var lastLaidOutBounds: CGRect = .zero
+
+    /// 供第二期盲打热区校准注入的按字母归一化偏移（可选）。
+    var calibratedCenterProvider: ((UInt8, CGRect) -> CGPoint)?
+
+    private static let pullDownThreshold: CGFloat = 16
+    private static let spaceLongPressDelay: TimeInterval = 0.28
+    private static let defaultLongPressDelay: TimeInterval = 0.42
+    private static let deleteRepeatDelay: TimeInterval = 0.25
+    private static let deleteRepeatInterval: TimeInterval = 0.065
+    private static let deleteClearPreeditDistance: CGFloat = 28
+    private static let deleteDragStep: CGFloat = 18
+    private static let spaceDragActivationDistance: CGFloat = 14
+    private static let cursorDragStep: CGFloat = 8
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            cancelAllTouches()
+        }
+    }
+
+    // MARK: - 配置与动态状态更新
+
+    func configure(layer: KeyboardLayer, metrics: KeyboardMetrics, showsGlobeKey: Bool) {
+        cancelAllTouches()
+        self.layerKind = layer
+        self.metrics = metrics
+        self.rowSpecs = KeyLayoutBuilder(metrics: metrics, showsGlobeKey: showsGlobeKey).build(layer)
+        rebuildKeyViews()
+        lastLaidOutBounds = .zero
+        setNeedsLayout()
+    }
+
+    func updateDynamicStates(
+        shiftTitle: String,
+        shiftActive: Bool,
+        modeTitle: String,
+        modeAccessibilityLabel: String,
+        punctuationTitle: String,
+        punctuationPreview: String,
+        punctuationAccessibilityLabel: String,
+        returnTitle: String,
+        returnProminent: Bool
+    ) {
+        for i in slots.indices {
+            switch slots[i].spec.identifier {
+            case "key_shift":
+                slots[i].spec.title = shiftTitle
+                slots[i].view.setTitle(shiftTitle)
+                slots[i].view.setActive(shiftActive)
+            case "key_mode":
+                slots[i].spec.title = modeTitle
+                slots[i].view.setTitle(modeTitle)
+                slots[i].view.accessibilityLabel = modeAccessibilityLabel
+            case "key_punctuation":
+                slots[i].spec.title = punctuationTitle
+                slots[i].spec.previewText = punctuationPreview
+                slots[i].view.setTitle(punctuationTitle)
+                slots[i].view.accessibilityLabel = punctuationAccessibilityLabel
+            case "key_return":
+                slots[i].spec.title = returnTitle
+                slots[i].view.setTitle(returnTitle)
+                slots[i].view.accessibilityLabel = returnTitle
+                slots[i].view.setActive(returnProminent)
+            default:
+                break
+            }
+        }
+    }
+
+    func refreshAppearance() {
+        for slot in slots {
+            slot.view.refreshAppearance()
+        }
+    }
+
+    /// 键盘切页、收起或切面板时取消所有活跃触摸和定时器。
+    func cancelAllTouches() {
+        for active in activeTouches {
+            active.invalidateTimers()
+            if slots.indices.contains(active.keyIndex) {
+                slots[active.keyIndex].view.setPressed(false)
+            }
+        }
+        activeTouches.removeAll()
+        previewTouchID = nil
+        if trackpadActive {
+            setTrackpadDimmed(false, exceptKeyIndex: nil)
+        }
+        delegate?.keyGridHidePreview(self)
+    }
+
+    // MARK: - 键帽构建与手工几何布局
+
+    private func rebuildKeyViews() {
+        for slot in slots {
+            slot.view.removeFromSuperview()
+        }
+        slots.removeAll(keepingCapacity: true)
+        rowRanges.removeAll(keepingCapacity: true)
+
+        for (rowIndex, row) in rowSpecs.enumerated() {
+            let start = slots.count
+            for (colIndex, spec) in row.keys.enumerated() {
+                let cap = KeyCapView(
+                    spec: spec,
+                    font: font(for: spec.fontKind),
+                    subFontSize: max(9, round(metrics.keyFontSize * 0.42)),
+                    cornerRadius: metrics.keyCornerRadius)
+                cap.onAccessibilityActivate = { [weak self] in
+                    guard let self else { return }
+                    self.delegate?.keyGridDidTriggerKeyFeedback(self)
+                    self.delegate?.keyGrid(self, didPerform: spec.action)
+                }
+                addSubview(cap)
+                slots.append(KeySlot(row: rowIndex, col: colIndex, spec: spec, frame: .zero, view: cap))
+            }
+            rowRanges.append(start..<slots.count)
+        }
+    }
+
+    private func font(for kind: KeySpec.FontKind) -> UIFont {
+        switch kind {
+        case .letter: return .systemFont(ofSize: metrics.keyFontSize)
+        case .function: return .systemFont(ofSize: max(15, metrics.keyFontSize - 6))
+        case .small: return .systemFont(ofSize: max(11, metrics.keyFontSize - 9))
+        case .number: return .systemFont(ofSize: metrics.keyFontSize + 1)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0, !rowSpecs.isEmpty else { return }
+        if bounds == lastLaidOutBounds { return }
+        lastLaidOutBounds = bounds
+
+        let rowCount = CGFloat(rowSpecs.count)
+        let rowGap = metrics.rowGap
+        let colGap = metrics.gap
+        let rowHeight = max(24, (bounds.height - rowGap * (rowCount - 1)) / rowCount)
+
+        for (rowIndex, rowSpec) in rowSpecs.enumerated() {
+            let range = rowRanges[rowIndex]
+            let count = range.count
+            guard count > 0 else { continue }
+            let y = CGFloat(rowIndex) * (rowHeight + rowGap)
+            let inset = rowSpec.horizontalInset
+            let availableWidth = max(0, bounds.width - inset * 2)
+            let totalGap = colGap * CGFloat(max(0, count - 1))
+            let usableWidth = max(0, availableWidth - totalGap)
+
+            let widths = resolveWidths(for: rowSpec.keys, usableWidth: usableWidth)
+            var x = inset
+            for offset in 0..<count {
+                let slotIndex = range.lowerBound + offset
+                let w = widths[offset]
+                let rect = CGRect(x: x, y: y, width: w, height: rowHeight)
+                slots[slotIndex].frame = rect
+                slots[slotIndex].view.frame = rect
+                x += w + colGap
+            }
+        }
+
+        reportLetterGeometry()
+    }
+
+    private func resolveWidths(for keys: [KeySpec], usableWidth: CGFloat) -> [CGFloat] {
+        var fixedSum: CGFloat = 0
+        var equalCount = 0
+        var flexCount = 0
+        for key in keys {
+            switch key.widthRule {
+            case .fixed(let w): fixedSum += w
+            case .equal: equalCount += 1
+            case .flexible: flexCount += 1
+            }
+        }
+
+        // 窄屏兜底：保留弹性键最小宽度，按比例压缩固定键。
+        let minFlexTotal: CGFloat = CGFloat(flexCount) * 52 + CGFloat(equalCount) * 24
+        let fixedScale: CGFloat
+        if fixedSum > 0, fixedSum + minFlexTotal > usableWidth {
+            fixedScale = max(0.5, (usableWidth - minFlexTotal) / fixedSum)
+        } else {
+            fixedScale = 1
+        }
+
+        let scaledFixedSum = fixedSum * fixedScale
+        let remaining = max(0, usableWidth - scaledFixedSum)
+        let equalOrFlexCount = equalCount + flexCount
+        let share = equalOrFlexCount > 0 ? remaining / CGFloat(equalOrFlexCount) : 0
+
+        return keys.map { key in
+            switch key.widthRule {
+            case .fixed(let w): return w * fixedScale
+            case .equal, .flexible: return share
+            }
+        }
+    }
+
+    private func reportLetterGeometry() {
+        guard layerKind == .letters, bounds.width > 0 else { return }
+        var frames: [KeyFrame?] = Array(repeating: nil, count: 26)
+        for slot in slots {
+            guard let letter = slot.spec.keyLetter,
+                  slot.frame.width > 0, slot.frame.height > 0
+            else { continue }
+            let idx = Int(letter - UInt8(ascii: "a"))
+            frames[idx] = KeyFrame(
+                x: slot.frame.minX,
+                y: slot.frame.minY,
+                width: slot.frame.width,
+                height: slot.frame.height)
+        }
+        guard frames.allSatisfy({ $0 != nil }) else { return }
+        delegate?.keyGrid(self, didUpdateLetterFrames: frames)
+    }
+
+    // MARK: - 零死区命中与边界保护
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let hitRect = CGRect(
+            x: -10,
+            y: -12,
+            width: bounds.width + 20,
+            height: bounds.height + 22)
+        return hitRect.contains(point)
+    }
+
+    private func nearestKeyIndex(at point: CGPoint) -> Int? {
+        guard !slots.isEmpty else { return nil }
+        let hitBounds = CGRect(
+            x: -12,
+            y: -20,
+            width: bounds.width + 24,
+            height: bounds.height + 34)
+        guard hitBounds.contains(point) else { return nil }
+
+        // 第一步：如果在字母层且挂了热区校准，优先对字母键按校准中心比距；
+        // 否则先命中可见矩形，再对缝隙按最近边距离兜底。
+        var bestIndex: Int?
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+
+        for (index, slot) in slots.enumerated() {
+            let f = slot.frame
+            guard f.width > 0, f.height > 0 else { continue }
+            if f.contains(point) {
+                bestIndex = index
+                bestDistSq = 0
+                break
+            }
+            let clampedX = min(max(point.x, f.minX), f.maxX)
+            let clampedY = min(max(point.y, f.minY), f.maxY)
+            let dx = point.x - clampedX
+            let dy = point.y - clampedY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestIndex = index
+            }
+        }
+
+        guard var chosen = bestIndex else { return nil }
+
+        // 第二步：字母层热区校准微调（仅当点落在字母行内部或缝隙且有校准偏移时）。
+        if layerKind == .letters, let centerProvider = calibratedCenterProvider {
+            let chosenSlot = slots[chosen]
+            if chosenSlot.spec.keyLetter != nil {
+                var calibratedBest = chosen
+                var calibratedDistSq = CGFloat.greatestFiniteMagnitude
+                for (index, slot) in slots.enumerated() {
+                    guard let letter = slot.spec.keyLetter else { continue }
+                    let center = centerProvider(letter, slot.frame)
+                    let dx = (point.x - center.x) / max(slot.frame.width, 1)
+                    let dy = (point.y - center.y) / max(slot.frame.height, 1)
+                    let d2 = dx * dx + dy * dy
+                    if d2 < calibratedDistSq {
+                        calibratedDistSq = d2
+                        calibratedBest = index
+                    }
+                }
+                chosen = calibratedBest
+            }
+        }
+
+        // 第三步：字母层边界保护（防误触底行与删除/Shift 缝隙）。
+        if layerKind == .letters, rowRanges.count == 4 {
+            chosen = applyLetterBoundaryProtection(chosen, point: point)
+        }
+        return chosen
+    }
+
+    private func applyLetterBoundaryProtection(_ index: Int, point: CGPoint) -> Int {
+        let slot = slots[index]
+        let isComposing = delegate?.isComposing ?? false
+        let row2 = rowRanges[2]
+        guard row2.count >= 3 else { return index }
+        let zIndex = row2.lowerBound + 1
+        let mIndex = row2.upperBound - 2
+        let zFrame = slots[zIndex].frame
+        let mFrame = slots[mIndex].frame
+
+        // 落在底行上缘紧贴 z..m 的区域：优先救回对应字母，避免打字误碰空格/回车/标点。
+        if slot.row == 3, point.x >= zFrame.minX - 8, point.x <= mFrame.maxX + 8 {
+            let allowance: CGFloat
+            if slot.spec.action == .returnKey {
+                allowance = isComposing ? 9 : 6
+            } else {
+                allowance = isComposing ? 11 : 7
+            }
+            if point.y <= zFrame.maxY + allowance {
+                var bestLetter = zIndex
+                var bestDx = CGFloat.greatestFiniteMagnitude
+                for candidate in zIndex...mIndex {
+                    let f = slots[candidate].frame
+                    let dx: CGFloat
+                    if point.x < f.minX {
+                        dx = f.minX - point.x
+                    } else if point.x > f.maxX {
+                        dx = point.x - f.maxX
+                    } else {
+                        dx = 0
+                    }
+                    if dx < bestDx {
+                        bestDx = dx
+                        bestLetter = candidate
+                    }
+                }
+                return bestLetter
+            }
+        }
+
+        // 落在删除键外缘缝隙（未落到删除键可视面内）时，优先救回 l 或 m。
+        if slot.spec.action == .backspace, !slot.frame.contains(point) {
+            let lIndex = rowRanges[1].upperBound - 1
+            let lFrame = slots[lIndex].frame
+            if point.y <= lFrame.maxY + (isComposing ? 9 : 6), point.x <= lFrame.maxX + 6 {
+                return lIndex
+            }
+            if point.x <= mFrame.maxX + (isComposing ? 10 : 6) {
+                return mIndex
+            }
+        }
+
+        // 落在 Shift 外缘缝隙（未落到 Shift 可视面内）时，优先救回 a 或 z。
+        if slot.spec.action == .shift, !slot.frame.contains(point) {
+            let aIndex = rowRanges[1].lowerBound
+            let aFrame = slots[aIndex].frame
+            if point.y <= aFrame.maxY + (isComposing ? 9 : 6), point.x >= aFrame.minX - 6 {
+                return aIndex
+            }
+            if point.x >= zFrame.minX - (isComposing ? 10 : 6) {
+                return zIndex
+            }
+        }
+
+        return index
+    }
+
+    // MARK: - Touch-Down 0ms 即时提交与多指 Rollover
+
+    private func shouldCommitOnTouchDown(_ spec: KeySpec) -> Bool {
+        if spec.pullDownAction != nil {
+            return false
+        }
+        let isComposing = delegate?.isComposing ?? false
+        let isChinese = delegate?.isChineseMode ?? true
+        switch spec.action {
+        case .type, .insert, .shift, .toggleMode, .showLetters, .showSymbols, .nextInputMode, .backspace:
+            return true
+        case .space:
+            return isComposing
+        case .returnKey:
+            return isComposing || (delegate?.currentReturnKeyType ?? .default) == .default
+        case .punctuateTap:
+            return isChinese
+        case .showNumbers:
+            return false
+        default:
+            return false
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let ordered = touches.count > 1
+            ? touches.sorted { $0.timestamp < $1.timestamp }
+            : Array(touches)
+        for touch in ordered {
+            handleTouchBegan(touch)
+        }
+    }
+
+    private func handleTouchBegan(_ touch: UITouch) {
+        let point = touch.location(in: self)
+        guard let keyIndex = nearestKeyIndex(at: point) else { return }
+
+        // 多指 Rollover：若前一指按着未提交的延迟打字键（如上排带下拉数字的字母），
+        // 新手指落下时先按顺序提交前一指，保证连打 0 阻塞且不乱序。
+        flushDeferredTypingTouches()
+
+        let slot = slots[keyIndex]
+        let spec = slot.spec
+        let active = ActiveTouch(id: ObjectIdentifier(touch), keyIndex: keyIndex, startPoint: point)
+        activeTouches.append(active)
+
+        slot.view.setPressed(true)
+        if let letter = spec.keyLetter {
+            delegate?.keyGrid(self, didRecordTouchPoint: KeyPoint(x: point.x, y: point.y), for: letter)
+        }
+        delegate?.keyGridDidTriggerKeyFeedback(self)
+        showPreviewIfNeeded(for: active, pullDown: false)
+
+        if shouldCommitOnTouchDown(spec) {
+            active.committed = true
+            delegate?.keyGrid(self, didPerform: spec.action)
+            if spec.action == .backspace {
+                scheduleDeleteRepeat(for: active)
+            }
+        } else {
+            scheduleLongPressIfNeeded(for: active, spec: spec)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            guard let active = activeTouches.first(where: { $0.id == id }) else { continue }
+            handleTouchMoved(touch, active: active)
+        }
+    }
+
+    private func handleTouchMoved(_ touch: UITouch, active: ActiveTouch) {
+        let current = touch.location(in: self)
+        let dx = current.x - active.startPoint.x
+        let dy = current.y - active.startPoint.y
+        let spec = slots[active.keyIndex].spec
+
+        // 1. 空格键触控板模式（非组合态）
+        if spec.action == .space, !active.committed {
+            if !active.isTrackpad,
+               !(delegate?.isComposing ?? false),
+               abs(dx) >= Self.spaceDragActivationDistance,
+               abs(dx) > abs(dy) * 1.4 {
+                activateTrackpad(for: active, at: current)
+            }
+            if active.isTrackpad {
+                let step = Int((current.x - active.trackpadAnchorX) / Self.cursorDragStep)
+                let delta = step - active.lastDragStep
+                if delta != 0 {
+                    active.lastDragStep = step
+                    delegate?.keyGrid(self, didPerform: .moveCursor(delta))
+                }
+                return
+            }
+        }
+
+        // 2. 上排字母下拉输入数字
+        if spec.pullDownAction != nil, !active.committed {
+            if !active.isPullDownActive {
+                if dy >= Self.pullDownThreshold, dy > abs(dx) * 1.1 {
+                    active.isPullDownActive = true
+                    active.invalidateTimers()
+                    delegate?.keyGridDidTriggerSelectionFeedback(self)
+                    showPreviewIfNeeded(for: active, pullDown: true)
+                }
+            } else if dy < 6 {
+                active.isPullDownActive = false
+                showPreviewIfNeeded(for: active, pullDown: false)
+            }
+            return
+        }
+
+        // 3. 删除键左滑：组合态一次清空整段编码，非组合态按步长连删
+        if spec.action == .backspace {
+            if delegate?.isComposing == true {
+                if !active.didClearPreeditSwipe, dx <= -Self.deleteClearPreeditDistance, abs(dx) > abs(dy) * 1.2 {
+                    active.didClearPreeditSwipe = true
+                    active.invalidateRepeatTimers()
+                    delegate?.keyGridDidTriggerSelectionFeedback(self)
+                    delegate?.keyGrid(self, didPerform: .clearPreedit)
+                }
+            } else if !active.didClearPreeditSwipe {
+                if !active.isDeleteDrag, dx <= -Self.deleteDragStep, abs(dx) > abs(dy) {
+                    active.isDeleteDrag = true
+                    active.invalidateRepeatTimers()
+                }
+                if active.isDeleteDrag {
+                    let step = Int(dx / Self.deleteDragStep)
+                    if step < active.lastDragStep {
+                        let count = active.lastDragStep - step
+                        active.lastDragStep = step
+                        delegate?.keyGrid(self, didPerform: .deleteBackward(count))
+                    } else if step > active.lastDragStep {
+                        active.lastDragStep = step
+                    }
+                }
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            finishTouch(touch, cancelled: false)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            finishTouch(touch, cancelled: true)
+        }
+    }
+
+    private func finishTouch(_ touch: UITouch, cancelled: Bool) {
+        let id = ObjectIdentifier(touch)
+        guard let idx = activeTouches.firstIndex(where: { $0.id == id }) else { return }
+        let active = activeTouches.remove(at: idx)
+        active.invalidateTimers()
+
+        let keyIndex = active.keyIndex
+        if slots.indices.contains(keyIndex) {
+            let stillHeld = activeTouches.contains { $0.keyIndex == keyIndex }
+            if !stillHeld {
+                slots[keyIndex].view.setPressed(false)
+            }
+        }
+        if active.isTrackpad {
+            setTrackpadDimmed(false, exceptKeyIndex: nil)
+        }
+        if previewTouchID == id {
+            previewTouchID = nil
+            delegate?.keyGridHidePreview(self)
+        }
+
+        guard !cancelled, !active.committed, !active.didLongPress, !active.isTrackpad,
+              slots.indices.contains(keyIndex)
+        else { return }
+
+        let spec = slots[keyIndex].spec
+        if active.isPullDownActive, let pullAction = spec.pullDownAction {
+            delegate?.keyGrid(self, didPerform: pullAction)
+            return
+        }
+
+        // 抬手提交延迟键：只要没明显滑出整个键区（宽松边界防误丢键），就执行动作。
+        let endPoint = touch.location(in: self)
+        let looseFrame = slots[keyIndex].frame.insetBy(dx: -18, dy: -18)
+        if looseFrame.contains(endPoint) || spec.keyLetter != nil {
+            delegate?.keyGrid(self, didPerform: spec.action)
+        }
+    }
+
+    private func flushDeferredTypingTouches() {
+        for active in activeTouches where !active.committed && !active.didLongPress && !active.isTrackpad && !active.isPullDownActive {
+            guard slots.indices.contains(active.keyIndex) else { continue }
+            let spec = slots[active.keyIndex].spec
+            if spec.keyLetter != nil || spec.action == .punctuateTap {
+                active.committed = true
+                active.invalidateTimers()
+                delegate?.keyGrid(self, didPerform: spec.action)
+            }
+        }
+    }
+
+    // MARK: - 定时器与反馈
+
+    private func scheduleLongPressIfNeeded(for active: ActiveTouch, spec: KeySpec) {
+        let touchID = active.id
+        if spec.action == .space {
+            let timer = Timer(timeInterval: Self.spaceLongPressDelay, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let active = self.activeTouches.first(where: { $0.id == touchID }),
+                          !active.committed, !active.isTrackpad,
+                          !(self.delegate?.isComposing ?? false)
+                    else { return }
+                    self.activateTrackpad(for: active, at: active.startPoint)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            active.longPressTimer = timer
+            return
+        }
+
+        guard let longAction = spec.longPressAction else { return }
+        let timer = Timer(timeInterval: Self.defaultLongPressDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let active = self.activeTouches.first(where: { $0.id == touchID }),
+                      !active.committed, !active.isPullDownActive
+                else { return }
+                if !self.canPerformLongPress(longAction) { return }
+                active.didLongPress = true
+                self.delegate?.keyGridDidTriggerSelectionFeedback(self)
+                self.delegate?.keyGrid(self, didPerform: longAction)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        active.longPressTimer = timer
+    }
+
+    private func canPerformLongPress(_ action: KeyAction) -> Bool {
+        switch action {
+        case .punctuate(","):
+            return !(delegate?.isChineseMode ?? true)
+        case .newline:
+            return !(delegate?.isComposing ?? false) && (delegate?.currentReturnKeyType ?? .default) != .default
+        default:
+            return true
+        }
+    }
+
+    private func scheduleDeleteRepeat(for active: ActiveTouch) {
+        let touchID = active.id
+        let delayTimer = Timer(timeInterval: Self.deleteRepeatDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let active = self.activeTouches.first(where: { $0.id == touchID }),
+                      !active.isDeleteDrag, !active.didClearPreeditSwipe
+                else { return }
+                self.delegate?.keyGrid(self, didPerform: .backspaceSyllable)
+                let repeatTimer = Timer(timeInterval: Self.deleteRepeatInterval, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let active = self.activeTouches.first(where: { $0.id == touchID }),
+                              !active.isDeleteDrag, !active.didClearPreeditSwipe
+                        else { return }
+                        self.delegate?.keyGrid(self, didPerform: .backspaceSyllable)
+                    }
+                }
+                RunLoop.main.add(repeatTimer, forMode: .common)
+                active.repeatTimer = repeatTimer
+            }
+        }
+        RunLoop.main.add(delayTimer, forMode: .common)
+        active.repeatDelayTimer = delayTimer
+    }
+
+    private func activateTrackpad(for active: ActiveTouch, at point: CGPoint) {
+        active.isTrackpad = true
+        active.invalidateTimers()
+        active.trackpadAnchorX = point.x
+        active.lastDragStep = 0
+        delegate?.keyGridDidTriggerSelectionFeedback(self)
+        setTrackpadDimmed(true, exceptKeyIndex: active.keyIndex)
+    }
+
+    private func setTrackpadDimmed(_ dimmed: Bool, exceptKeyIndex: Int?) {
+        trackpadActive = dimmed
+        for (idx, slot) in slots.enumerated() {
+            slot.view.setDimmed(dimmed && idx != exceptKeyIndex)
+        }
+    }
+
+    private func showPreviewIfNeeded(for active: ActiveTouch, pullDown: Bool) {
+        guard slots.indices.contains(active.keyIndex) else { return }
+        let slot = slots[active.keyIndex]
+        guard slot.spec.showsPreview else { return }
+        let text = (pullDown ? slot.spec.pullDownText : nil)
+            ?? slot.spec.previewText
+            ?? slot.spec.title
+        guard !text.isEmpty else { return }
+        previewTouchID = active.id
+        delegate?.keyGrid(
+            self,
+            showPreview: text,
+            forKeyFrame: slot.frame,
+            highlighted: pullDown,
+            preferAbove: pullDown)
+    }
+}
+
+/// 纯渲染键帽：不截获触摸事件，无滞后动画，直接响应高亮、激活和触控板淡化状态。
+private final class KeyCapView: UIView {
+    var onAccessibilityActivate: (() -> Void)?
+
+    private let isFunctionKey: Bool
+    private let titleLabel = UILabel()
+    private var subLabel: UILabel?
+    private var iconView: UIImageView?
+    private var isPressed = false
+    private var isActive = false
+
+    init(spec: KeySpec, font: UIFont, subFontSize: CGFloat, cornerRadius: CGFloat) {
+        self.isFunctionKey = spec.isFunctionKey
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        isAccessibilityElement = true
+        accessibilityTraits = .keyboardKey
+        accessibilityIdentifier = spec.identifier
+        accessibilityLabel = spec.accessibilityLabel
+        accessibilityHint = spec.accessibilityHint
+
+        if let imageName = spec.systemImageName {
+            let symbol = UIImage.SymbolConfiguration(pointSize: font.pointSize, weight: .regular)
+            let imageView = UIImageView(image: UIImage(systemName: imageName, withConfiguration: symbol))
+            imageView.tintColor = .label
+            imageView.contentMode = .center
+            addSubview(imageView)
+            iconView = imageView
+        } else {
+            titleLabel.text = spec.title
+            titleLabel.font = font
+            titleLabel.textColor = .label
+            titleLabel.textAlignment = .center
+            titleLabel.numberOfLines = spec.multiline ? 2 : 1
+            titleLabel.adjustsFontSizeToFitWidth = true
+            titleLabel.minimumScaleFactor = 0.6
+            addSubview(titleLabel)
+        }
+
+        if let sub = spec.pullDownText, !sub.isEmpty {
+            let label = UILabel()
+            label.text = sub
+            label.font = .systemFont(ofSize: subFontSize, weight: .regular)
+            label.textColor = .secondaryLabel
+            label.textAlignment = .right
+            addSubview(label)
+            subLabel = label
+        }
+
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        titleLabel.frame = bounds.insetBy(dx: 2, dy: 0)
+        iconView?.frame = bounds
+        if let subLabel {
+            let size = subLabel.intrinsicContentSize
+            subLabel.frame = CGRect(
+                x: bounds.width - size.width - 3.5,
+                y: 2,
+                width: size.width,
+                height: size.height)
+        }
+    }
+
+    override func accessibilityActivate() -> Bool {
+        onAccessibilityActivate?()
+        return true
+    }
+
+    func setTitle(_ title: String) {
+        titleLabel.text = title
+    }
+
+    func setPressed(_ pressed: Bool) {
+        guard pressed != isPressed else { return }
+        isPressed = pressed
+        updateColors()
+    }
+
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        updateColors()
+    }
+
+    func setDimmed(_ dimmed: Bool) {
+        alpha = dimmed ? 0.42 : 1
+    }
+
+    func refreshAppearance() {
+        updateColors()
+    }
+
+    private func updateColors() {
+        let base = isFunctionKey ? KeyboardPalette.functionKey : KeyboardPalette.key
+        backgroundColor = isPressed
+            ? KeyboardPalette.pressed
+            : (isActive ? KeyboardPalette.accent : base)
+        titleLabel.textColor = isActive ? .white : .label
+        iconView?.tintColor = isActive ? .white : .label
+        subLabel?.textColor = isActive ? UIColor.white.withAlphaComponent(0.75) : .secondaryLabel
+    }
+}
