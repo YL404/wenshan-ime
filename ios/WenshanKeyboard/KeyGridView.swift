@@ -91,6 +91,7 @@ final class KeyGridView: UIView {
     var calibratedCenterProvider: ((UInt8, CGRect) -> CGPoint)?
 
     private static let pullDownThreshold: CGFloat = 16
+    private static let bottomRowPullDownThreshold: CGFloat = 12
     private static let spaceLongPressDelay: TimeInterval = 0.28
     private static let defaultLongPressDelay: TimeInterval = 0.42
     private static let deleteRepeatDelay: TimeInterval = 0.25
@@ -135,7 +136,10 @@ final class KeyGridView: UIView {
         shiftTitle: String,
         shiftActive: Bool,
         modeTitle: String,
+        modeSubTitle: String,
+        modePullDownPreview: String,
         modeAccessibilityLabel: String,
+        fullWidthChinese: Bool,
         punctuationTitle: String,
         punctuationPreview: String,
         punctuationAccessibilityLabel: String,
@@ -143,6 +147,15 @@ final class KeyGridView: UIView {
         returnProminent: Bool
     ) {
         for i in slots.indices {
+            if let pullDown = slots[i].spec.letterPullDown {
+                let badge = pullDown.badge(fullWidthChinese: fullWidthChinese)
+                let preview = pullDown.preview(fullWidthChinese: fullWidthChinese)
+                slots[i].spec.pullDownText = badge
+                slots[i].spec.pullDownPreviewText = preview
+                slots[i].spec.accessibilityHint = "下拉输入 \(preview)"
+                slots[i].view.setSubTitle(badge)
+                slots[i].view.accessibilityHint = slots[i].spec.accessibilityHint
+            }
             switch slots[i].spec.identifier {
             case "key_shift":
                 slots[i].spec.title = shiftTitle
@@ -150,7 +163,10 @@ final class KeyGridView: UIView {
                 slots[i].view.setActive(shiftActive)
             case "key_mode":
                 slots[i].spec.title = modeTitle
+                slots[i].spec.pullDownText = modeSubTitle
+                slots[i].spec.pullDownPreviewText = modePullDownPreview
                 slots[i].view.setTitle(modeTitle)
+                slots[i].view.setSubTitle(modeSubTitle)
                 slots[i].view.accessibilityLabel = modeAccessibilityLabel
             case "key_punctuation":
                 slots[i].spec.title = punctuationTitle
@@ -319,11 +335,12 @@ final class KeyGridView: UIView {
     // MARK: - 零死区命中与边界保护
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        // 顶部只做轻微扩展，绝不侵入上方顶栏（候选条/工具栏）的触摸热区。
         let hitRect = CGRect(
             x: -10,
-            y: -12,
+            y: -2,
             width: bounds.width + 20,
-            height: bounds.height + 22)
+            height: bounds.height + 12)
         return hitRect.contains(point)
     }
 
@@ -331,9 +348,9 @@ final class KeyGridView: UIView {
         guard !slots.isEmpty else { return nil }
         let hitBounds = CGRect(
             x: -12,
-            y: -20,
+            y: -6,
             width: bounds.width + 24,
-            height: bounds.height + 34)
+            height: bounds.height + 20)
         guard hitBounds.contains(point) else { return nil }
 
         // 第一步：如果在字母层且挂了热区校准，优先对字母键按校准中心比距；
@@ -554,16 +571,19 @@ final class KeyGridView: UIView {
             }
         }
 
-        // 2. 上排字母下拉输入数字
+        // 2. 下拉快捷动作（数字、常用符号、底行全半角切换）
         if spec.pullDownAction != nil, !active.committed {
+            let isBottomRow = slots[active.keyIndex].row == rowRanges.count - 1
+            let threshold = isBottomRow ? Self.bottomRowPullDownThreshold : Self.pullDownThreshold
+            let slopeRatio: CGFloat = isBottomRow ? 1.0 : 1.1
             if !active.isPullDownActive {
-                if dy >= Self.pullDownThreshold, dy > abs(dx) * 1.1 {
+                if dy >= threshold, dy > abs(dx) * slopeRatio {
                     active.isPullDownActive = true
                     active.invalidateTimers()
                     delegate?.keyGridDidTriggerSelectionFeedback(self)
                     showPreviewIfNeeded(for: active, pullDown: true)
                 }
-            } else if dy < 6 {
+            } else if dy < 5 {
                 active.isPullDownActive = false
                 showPreviewIfNeeded(for: active, pullDown: false)
             }
@@ -754,10 +774,19 @@ final class KeyGridView: UIView {
     private func showPreviewIfNeeded(for active: ActiveTouch, pullDown: Bool) {
         guard slots.indices.contains(active.keyIndex) else { return }
         let slot = slots[active.keyIndex]
-        guard slot.spec.showsPreview else { return }
-        let text = (pullDown ? slot.spec.pullDownText : nil)
-            ?? slot.spec.previewText
-            ?? slot.spec.title
+        if !pullDown && !slot.spec.showsPreview {
+            if previewTouchID == active.id {
+                previewTouchID = nil
+                delegate?.keyGridHidePreview(self)
+            }
+            return
+        }
+        let text: String
+        if pullDown {
+            text = slot.spec.pullDownPreviewText ?? slot.spec.pullDownText ?? ""
+        } else {
+            text = slot.spec.previewText ?? slot.spec.title
+        }
         guard !text.isEmpty else { return }
         previewTouchID = active.id
         delegate?.keyGrid(
@@ -774,6 +803,7 @@ private final class KeyCapView: UIView {
     var onAccessibilityActivate: (() -> Void)?
 
     private let isFunctionKey: Bool
+    private let isMultiline: Bool
     private let titleLabel = UILabel()
     private var subLabel: UILabel?
     private var iconView: UIImageView?
@@ -782,6 +812,7 @@ private final class KeyCapView: UIView {
 
     init(spec: KeySpec, font: UIFont, subFontSize: CGFloat, cornerRadius: CGFloat) {
         self.isFunctionKey = spec.isFunctionKey
+        self.isMultiline = spec.multiline
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         layer.cornerRadius = cornerRadius
@@ -817,7 +848,7 @@ private final class KeyCapView: UIView {
             let label = UILabel()
             label.text = sub
             label.font = .systemFont(ofSize: subFontSize, weight: .regular)
-            label.textColor = .secondaryLabel
+            label.textColor = UIColor.secondaryLabel.withAlphaComponent(0.78)
             label.textAlignment = .right
             addSubview(label)
             subLabel = label
@@ -838,12 +869,17 @@ private final class KeyCapView: UIView {
                 cornerRadius: layer.cornerRadius
             ).cgPath
         }
-        titleLabel.frame = bounds.insetBy(dx: 2, dy: 0)
+        let topOffset: CGFloat = (subLabel != nil && !isMultiline) ? 2.5 : 0
+        titleLabel.frame = CGRect(
+            x: 2,
+            y: topOffset,
+            width: max(0, bounds.width - 4),
+            height: max(0, bounds.height - topOffset))
         iconView?.frame = bounds
         if let subLabel {
             let size = subLabel.intrinsicContentSize
             subLabel.frame = CGRect(
-                x: bounds.width - size.width - 3.5,
+                x: max(2, bounds.width - size.width - 3),
                 y: 2,
                 width: size.width,
                 height: size.height)
@@ -857,6 +893,13 @@ private final class KeyCapView: UIView {
 
     func setTitle(_ title: String) {
         titleLabel.text = title
+    }
+
+    func setSubTitle(_ text: String?) {
+        guard let subLabel, subLabel.text != text else { return }
+        subLabel.text = text
+        subLabel.isHidden = (text ?? "").isEmpty
+        setNeedsLayout()
     }
 
     func setPressed(_ pressed: Bool) {
@@ -889,6 +932,8 @@ private final class KeyCapView: UIView {
             : KeyboardPalette.keyShadow.resolvedColor(with: traitCollection).cgColor
         titleLabel.textColor = isActive ? .white : .label
         iconView?.tintColor = isActive ? .white : .label
-        subLabel?.textColor = isActive ? UIColor.white.withAlphaComponent(0.75) : .secondaryLabel
+        subLabel?.textColor = isActive
+            ? UIColor.white.withAlphaComponent(0.75)
+            : UIColor.secondaryLabel.withAlphaComponent(0.78)
     }
 }

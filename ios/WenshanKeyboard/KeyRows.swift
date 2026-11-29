@@ -28,10 +28,50 @@ enum KeyAction: Equatable {
     case moveCursor(Int)
     case shift
     case toggleMode
+    case toggleFullWidth
     case showNumbers
     case showLetters
     case showSymbols
     case nextInputMode
+}
+
+/// 字母键下滑输入的规格：固定字符（如数字、`@`）或随中文全/半角切换的常用标点。
+struct LetterPullDownSpec: Equatable {
+    let fullWidthBadge: String
+    let halfWidthBadge: String
+    let fullWidthPreview: String
+    let halfWidthPreview: String
+    let action: KeyAction
+
+    init(fixed symbol: String) {
+        self.fullWidthBadge = symbol
+        self.halfWidthBadge = symbol
+        self.fullWidthPreview = symbol
+        self.halfWidthPreview = symbol
+        self.action = .insert(symbol)
+    }
+
+    init(
+        punct ascii: String,
+        fullBadge: String,
+        fullPreview: String? = nil,
+        halfBadge: String? = nil,
+        halfPreview: String? = nil
+    ) {
+        self.fullWidthBadge = fullBadge
+        self.halfWidthBadge = halfBadge ?? ascii
+        self.fullWidthPreview = fullPreview ?? fullBadge
+        self.halfWidthPreview = halfPreview ?? halfBadge ?? ascii
+        self.action = .punctuate(ascii)
+    }
+
+    func badge(fullWidthChinese: Bool) -> String {
+        fullWidthChinese ? fullWidthBadge : halfWidthBadge
+    }
+
+    func preview(fullWidthChinese: Bool) -> String {
+        fullWidthChinese ? fullWidthPreview : halfWidthPreview
+    }
 }
 
 /// 单个键位的静态规格。渲染、命中和事件分发都基于它，不再为每个键建独立 UIButton。
@@ -52,7 +92,9 @@ struct KeySpec {
     var action: KeyAction
     var longPressAction: KeyAction? = nil
     var pullDownText: String? = nil
+    var pullDownPreviewText: String? = nil
     var pullDownAction: KeyAction? = nil
+    var letterPullDown: LetterPullDownSpec? = nil
     var previewText: String? = nil
     var showsPreview: Bool = true
     var isFunctionKey: Bool = false
@@ -84,7 +126,28 @@ struct KeyLayoutBuilder {
     let showsGlobeKey: Bool
 
     private static let letterRows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-    private static let topRowDigits = Array("1234567890")
+    private static let topRowPullDowns: [LetterPullDownSpec] =
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"].map { .init(fixed: $0) }
+    private static let middleRowPullDowns: [LetterPullDownSpec] = [
+        .init(fixed: "@"),
+        .init(fixed: "#"),
+        .init(punct: "$", fullBadge: "￥"),
+        .init(fixed: "%"),
+        .init(fixed: "-"),
+        .init(punct: "_", fullBadge: "—", fullPreview: "——"),
+        .init(punct: "(", fullBadge: "（", fullPreview: "（）"),
+        .init(punct: ")", fullBadge: "）"),
+        .init(punct: ":", fullBadge: "："),
+    ]
+    private static let bottomRowPullDowns: [LetterPullDownSpec] = [
+        .init(punct: "~", fullBadge: "～"),
+        .init(punct: "\"", fullBadge: "“", fullPreview: "“”"),
+        .init(punct: "[", fullBadge: "【", fullPreview: "【】"),
+        .init(punct: ";", fullBadge: "；"),
+        .init(punct: "/", fullBadge: "、"),
+        .init(punct: "!", fullBadge: "！"),
+        .init(punct: "?", fullBadge: "？"),
+    ]
 
     func build(_ layer: KeyboardLayer) -> [KeyRowSpec] {
         switch layer {
@@ -122,11 +185,15 @@ struct KeyLayoutBuilder {
         case .letters:
             let rows = Self.letterRows
             let topRow = rows[0].enumerated().map {
-                makeLetterKey($0.element, pullDownDigit: String(Self.topRowDigits[$0.offset]))
+                makeLetterKey($0.element, pullDown: Self.topRowPullDowns[$0.offset])
             }
-            let middleRow = rows[1].map { makeLetterKey($0) }
+            let middleRow = rows[1].enumerated().map {
+                makeLetterKey($0.element, pullDown: Self.middleRowPullDowns[$0.offset])
+            }
             let sideWidth = metrics.letterWidth * 1.3
-            let bottomLetters = rows[2].map { makeLetterKey($0) }
+            let bottomLetters = rows[2].enumerated().map {
+                makeLetterKey($0.element, pullDown: Self.bottomRowPullDowns[$0.offset])
+            }
             let shiftKey = KeySpec(
                 title: "⇧",
                 identifier: "key_shift",
@@ -169,7 +236,11 @@ struct KeyLayoutBuilder {
                     title: "中",
                     identifier: "key_mode",
                     accessibilityLabel: "中文模式，点击切换英文",
+                    accessibilityHint: "下滑切换全角与半角标点",
                     action: .toggleMode,
+                    pullDownText: "全",
+                    pullDownPreviewText: "半角",
+                    pullDownAction: .toggleFullWidth,
                     showsPreview: false,
                     isFunctionKey: false,
                     widthRule: .fixed(max(44, unit)),
@@ -199,15 +270,19 @@ struct KeyLayoutBuilder {
         }
     }
 
-    private func makeLetterKey(_ character: Character, pullDownDigit: String? = nil) -> KeySpec {
-        KeySpec(
+    private func makeLetterKey(_ character: Character, pullDown: LetterPullDownSpec? = nil) -> KeySpec {
+        let badge = pullDown?.badge(fullWidthChinese: true)
+        let preview = pullDown?.preview(fullWidthChinese: true)
+        return KeySpec(
             title: String(character),
             identifier: "key_\(character)",
             accessibilityLabel: String(character),
-            accessibilityHint: pullDownDigit.map { "下拉输入数字 \($0)" },
+            accessibilityHint: preview.map { "下拉输入 \($0)" },
             action: .type(String(character)),
-            pullDownText: pullDownDigit,
-            pullDownAction: pullDownDigit.map { .insert($0) },
+            pullDownText: badge,
+            pullDownPreviewText: preview,
+            pullDownAction: pullDown?.action,
+            letterPullDown: pullDown,
             showsPreview: true,
             isFunctionKey: false,
             keyLetter: character.asciiValue,

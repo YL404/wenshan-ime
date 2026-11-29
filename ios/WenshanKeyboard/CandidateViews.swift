@@ -43,15 +43,13 @@ private func configureDismissButton(_ button: UIButton, action: @escaping () -> 
     button.accessibilityLabel = "收起键盘"
 }
 
-/// 空闲时占住顶栏：左侧品牌和状态，右侧全半角与收起。
+/// 空闲时占住顶栏：左侧品牌和状态，右侧收起。
 /// 输入开始后同一块位置换成 CandidateBar，高度不变，按键不跳。
 final class ToolbarBar: UIView {
-    var onToggleFullWidth: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private let brandLabel = UILabel()
     private let statusLabel = UILabel()
-    private let fullWidthButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     override init(frame: CGRect) {
@@ -67,7 +65,7 @@ final class ToolbarBar: UIView {
         brandLabel.accessibilityLabel = "文山输入法"
 
         statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.textColor = .label
+        statusLabel.textColor = .secondaryLabel
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.adjustsFontSizeToFitWidth = true
         statusLabel.minimumScaleFactor = 0.8
@@ -75,17 +73,11 @@ final class ToolbarBar: UIView {
         statusLabel.accessibilityIdentifier = "toolbar_status"
         statusLabel.isHidden = true
 
-        configureToolbarButton(fullWidthButton, image: nil, title: "全") { [weak self] in
-            self?.onToggleFullWidth?()
-        }
-        fullWidthButton.accessibilityIdentifier = "key_full_width"
-
         dismissButton.accessibilityIdentifier = "toolbar_dismiss"
         configureDismissButton(dismissButton) { [weak self] in self?.onDismiss?() }
 
         addSubview(brandLabel)
         addSubview(statusLabel)
-        addSubview(fullWidthButton)
         addSubview(dismissButton)
 
         NSLayoutConstraint.activate([
@@ -97,13 +89,8 @@ final class ToolbarBar: UIView {
             dismissButton.widthAnchor.constraint(equalToConstant: 44),
             dismissButton.heightAnchor.constraint(equalToConstant: 36),
 
-            fullWidthButton.trailingAnchor.constraint(equalTo: dismissButton.leadingAnchor, constant: -6),
-            fullWidthButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            fullWidthButton.widthAnchor.constraint(equalToConstant: 44),
-            fullWidthButton.heightAnchor.constraint(equalToConstant: 36),
-
             statusLabel.leadingAnchor.constraint(equalTo: brandLabel.trailingAnchor, constant: 10),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: fullWidthButton.leadingAnchor, constant: -8),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: dismissButton.leadingAnchor, constant: -8),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -114,23 +101,9 @@ final class ToolbarBar: UIView {
 
     func setStatus(_ text: String?, isError: Bool = false, hint: String? = nil) {
         statusLabel.text = text
-        statusLabel.textColor = isError ? .systemRed : .label
+        statusLabel.textColor = isError ? .systemRed : .secondaryLabel
         statusLabel.accessibilityHint = hint
         statusLabel.isHidden = text == nil
-    }
-
-    func setFullWidth(_ fullWidth: Bool) {
-        var config = fullWidthButton.configuration
-        config?.title = fullWidth ? "全" : "半"
-        fullWidthButton.configuration = config
-        fullWidthButton.accessibilityLabel = fullWidth
-            ? "全角标点，点击切换半角"
-            : "半角标点，点击切换全角"
-    }
-
-    func setFullWidthEnabled(_ enabled: Bool) {
-        fullWidthButton.isEnabled = enabled
-        fullWidthButton.alpha = enabled ? 1 : 0.4
     }
 }
 
@@ -149,10 +122,11 @@ final class CandidateBar: UIView {
         let startOffsetX: CGFloat
         let startedAt: TimeInterval
         let epoch: UInt64
+        let startedWhileDecelerating: Bool
     }
 
     private let collectionView: CandidateCollectionView
-    private let layout = UICollectionViewFlowLayout()
+    private let layout = CandidateStripLayout()
     private let expandButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
     private let emptyLabel = UILabel()
@@ -168,10 +142,6 @@ final class CandidateBar: UIView {
     var font = UIFont.systemFont(ofSize: 20)
 
     override init(frame: CGRect) {
-        layout.scrollDirection = .horizontal
-        layout.minimumInteritemSpacing = 0
-        layout.minimumLineSpacing = 2
-        layout.sectionInset = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         collectionView = CandidateCollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(frame: frame)
 
@@ -181,7 +151,9 @@ final class CandidateBar: UIView {
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = .clear
         collectionView.contentInsetAdjustmentBehavior = .never
-        collectionView.delaysContentTouches = false
+        // 保持系统默认触摸延时，让横向拖动第一时间由 panGestureRecognizer 接管，
+        // 不被 cell 高亮或长按菜单拦截；干脆点击依然立即触发 didSelectItemAt。
+        collectionView.delaysContentTouches = true
         collectionView.canCancelContentTouches = true
         collectionView.showsHorizontalScrollIndicator = false
         collectionView.alwaysBounceHorizontal = true
@@ -256,7 +228,6 @@ final class CandidateBar: UIView {
         if abs(size.width - laidOutSize.width) > 0.5 || abs(size.height - laidOutSize.height) > 0.5 {
             laidOutSize = size
             layout.invalidateLayout()
-            collectionView.layoutIfNeeded()
         }
         loadMoreIfNeeded()
     }
@@ -272,23 +243,45 @@ final class CandidateBar: UIView {
         guard changed else { return }
         candidateEpoch &+= 1
         rescuableTap = nil
-        self.candidates = candidates
-        hasMoreCandidates = hasMore
-        cachedWidths = candidates.enumerated().map { measureWidth(for: $0.element, isFirst: $0.offset == 0) }
-        collectionView.reloadData()
+
+        // 在首次 reloadData 前先预拉够约 2.5 屏宽度的候选，避免刚开始滑动就触发 insertItems 抖动。
+        var loaded = candidates
+        var more = hasMore
+        var widths = loaded.enumerated().map { measureWidth(for: $0.element, isFirst: $0.offset == 0) }
+        if more, !loaded.isEmpty, let onLoadMore {
+            let targetWidth = max(collectionView.bounds.width * 2.5, 900)
+            var totalWidth = layout.totalContentWidth(for: widths)
+            for _ in 0..<3 {
+                guard more, totalWidth < targetWidth else { break }
+                let batch = onLoadMore(loaded.count)
+                more = batch.hasMore
+                guard batch.items.count > loaded.count else { break }
+                let appended = Array(batch.items[loaded.count...])
+                let appendedWidths = appended.map { measureWidth(for: $0, isFirst: false) }
+                loaded.append(contentsOf: appended)
+                widths.append(contentsOf: appendedWidths)
+                totalWidth = layout.totalContentWidth(for: widths)
+            }
+        }
+
+        self.candidates = loaded
+        self.hasMoreCandidates = more
+        self.cachedWidths = widths
+        layout.itemWidths = widths
         layout.invalidateLayout()
-        if !candidates.isEmpty {
+        collectionView.reloadData()
+        if !loaded.isEmpty {
             collectionView.setContentOffset(.zero, animated: false)
         }
-        loadMoreIfNeeded()
     }
 
     func setCandidateFont(_ font: UIFont) {
         guard font != self.font else { return }
         self.font = font
         cachedWidths = candidates.enumerated().map { measureWidth(for: $0.element, isFirst: $0.offset == 0) }
+        layout.itemWidths = cachedWidths
+        layout.invalidateLayout()
         collectionView.reloadData()
-        collectionView.collectionViewLayout.invalidateLayout()
     }
 
     func setExpanded(_ expanded: Bool) {
@@ -303,15 +296,26 @@ final class CandidateBar: UIView {
         candidates.indices.contains(index) ? candidates[index] : nil
     }
 
-    /// 顶栏外缘（上方/左侧几像素留白）的拖动转发给候选条本身，避免边缘滑不动或误触选词。
-    func edgeScrollTarget(for point: CGPoint) -> UIView? {
-        guard !isHidden, !collectionView.isHidden, collectionView.bounds.width > 0 else { return nil }
-        let maxX = collectionView.frame.maxX + 4
-        guard point.x >= -10, point.x <= maxX,
-              point.y >= -10, point.y <= bounds.height + 4,
-              !expandButton.frame.insetBy(dx: -2, dy: -4).contains(point),
-              !dismissButton.frame.contains(point)
+    /// 顶栏及上下外缘（含与键区之间的缝隙上半段）优先交给按钮或候选条滚动，避免边缘划不动。
+    func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden else { return nil }
+        guard point.x >= -10, point.x <= bounds.width + 10,
+              point.y >= -10, point.y <= bounds.height + 3
         else { return nil }
+        if expandButton.isEnabled, expandButton.frame.insetBy(dx: -3, dy: -6).contains(point) {
+            return expandButton
+        }
+        if dismissButton.frame.insetBy(dx: -3, dy: -6).contains(point) {
+            return dismissButton
+        }
+        guard !collectionView.isHidden, collectionView.bounds.width > 0 else { return nil }
+        let maxX = collectionView.frame.maxX + 4
+        guard point.x <= maxX else { return nil }
+        let ptInCollection = convert(point, to: collectionView)
+        if collectionView.bounds.contains(ptInCollection),
+           let inner = collectionView.hitTest(ptInCollection, with: event) {
+            return inner
+        }
         return collectionView
     }
 
@@ -336,18 +340,15 @@ final class CandidateBar: UIView {
         else { return }
 
         let visibleRight = collectionView.contentOffset.x + collectionView.bounds.width
-        let cachedTotal = cachedWidths.reduce(0, +)
-            + CGFloat(max(0, cachedWidths.count - 1)) * layout.minimumLineSpacing
-            + layout.sectionInset.left + layout.sectionInset.right
-        var contentWidth = max(cachedTotal, collectionView.collectionViewLayout.collectionViewContentSize.width)
-        guard visibleRight >= contentWidth - 180 else { return }
+        var contentWidth = layout.totalContentWidth(for: cachedWidths)
+        guard visibleRight >= contentWidth - 320 else { return }
 
         isLoadingMore = true
         defer { isLoadingMore = false }
 
         let start = candidates.count
-        for _ in 0..<4 {
-            guard hasMoreCandidates, visibleRight >= contentWidth - 180 else { break }
+        for _ in 0..<3 {
+            guard hasMoreCandidates, visibleRight >= contentWidth - 320 else { break }
             let batch = onLoadMore(candidates.count)
             hasMoreCandidates = batch.hasMore
             guard batch.items.count > candidates.count else { break }
@@ -355,9 +356,10 @@ final class CandidateBar: UIView {
             let widths = appended.map { measureWidth(for: $0, isFirst: false) }
             candidates.append(contentsOf: appended)
             cachedWidths.append(contentsOf: widths)
-            contentWidth += widths.reduce(0, +) + CGFloat(widths.count) * layout.minimumLineSpacing
+            contentWidth = layout.totalContentWidth(for: cachedWidths)
         }
         guard candidates.count > start else { return }
+        layout.itemWidths = cachedWidths
         let indexPaths = (start..<candidates.count).map { IndexPath(item: $0, section: 0) }
         UIView.performWithoutAnimation {
             collectionView.insertItems(at: indexPaths)
@@ -365,7 +367,7 @@ final class CandidateBar: UIView {
     }
 }
 
-extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
         candidates.count
     }
@@ -385,23 +387,10 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
         return cell
     }
 
-    func collectionView(
-        _ collectionView: UICollectionView,
-        layout collectionViewLayout: UICollectionViewLayout,
-        sizeForItemAt indexPath: IndexPath
-    ) -> CGSize {
-        let width = cachedWidths.indices.contains(indexPath.item)
-            ? cachedWidths[indexPath.item]
-            : measureWidth(for: candidates[indexPath.item], isFirst: indexPath.item == 0)
-        let height = collectionView.bounds.height > 0 ? floor(collectionView.bounds.height) : 36
-        return CGSize(width: width, height: max(30, height))
-    }
-
     private func handleCandidateTouchDown(at point: CGPoint) {
-        if collectionView.isDecelerating {
-            collectionView.setContentOffset(collectionView.contentOffset, animated: false)
-        }
-        guard let index = candidateIndex(near: point),
+        let decelerating = collectionView.isDecelerating
+        guard !decelerating,
+              let index = candidateIndex(near: point),
               candidates.indices.contains(index)
         else {
             rescuableTap = nil
@@ -412,7 +401,8 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
             title: candidates[index],
             startOffsetX: collectionView.contentOffset.x,
             startedAt: ProcessInfo.processInfo.systemUptime,
-            epoch: candidateEpoch)
+            epoch: candidateEpoch,
+            startedWhileDecelerating: decelerating)
     }
 
     private func candidateIndex(near point: CGPoint) -> Int? {
@@ -441,7 +431,7 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         loadMoreIfNeeded()
-        if let tap = rescuableTap, abs(scrollView.contentOffset.x - tap.startOffsetX) >= 12 {
+        if let tap = rescuableTap, abs(scrollView.contentOffset.x - tap.startOffsetX) >= 6 {
             rescuableTap = nil
         }
     }
@@ -449,21 +439,16 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard let tap = rescuableTap else { return }
         rescuableTap = nil
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = now - tap.startedAt
+        guard !tap.startedWhileDecelerating, !decelerate else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - tap.startedAt
         let offsetDelta = abs(scrollView.contentOffset.x - tap.startOffsetX)
         let panTransX = abs(scrollView.panGestureRecognizer.translation(in: self).x)
-        let panVelX = abs(scrollView.panGestureRecognizer.velocity(in: self).x)
         if tap.epoch == candidateEpoch,
-           elapsed < 0.28,
-           offsetDelta < 12,
-           panTransX < 14,
-           (!decelerate || panVelX < 160),
+           elapsed < 0.22,
+           offsetDelta < 5,
+           panTransX < 6,
            candidates.indices.contains(tap.index),
            candidates[tap.index] == tap.title {
-            if decelerate {
-                scrollView.setContentOffset(CGPoint(x: tap.startOffsetX, y: 0), animated: false)
-            }
             onSelect?(tap.index)
         }
     }
@@ -500,6 +485,73 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegateFlow
             }
             return UIMenu(children: actions)
         }
+    }
+}
+
+/// 单行候选条专用布局：按预测量宽度直接线性排布，二分定位可见区间，水平滚动零重排。
+private final class CandidateStripLayout: UICollectionViewLayout {
+    var itemWidths: [CGFloat] = []
+    private let itemSpacing: CGFloat = 2
+    private let horizontalInset: CGFloat = 4
+    private var cachedAttributes: [UICollectionViewLayoutAttributes] = []
+    private var contentWidth: CGFloat = 0
+    private var cachedHeight: CGFloat = 0
+
+    func totalContentWidth(for widths: [CGFloat]) -> CGFloat {
+        guard !widths.isEmpty else { return 0 }
+        let sum = widths.reduce(0, +)
+        return horizontalInset * 2 + sum + CGFloat(widths.count - 1) * itemSpacing
+    }
+
+    override func prepare() {
+        super.prepare()
+        guard let collectionView else { return }
+        let height = max(1, collectionView.bounds.height)
+        cachedHeight = height
+        cachedAttributes.removeAll(keepingCapacity: true)
+        var x = horizontalInset
+        for (index, width) in itemWidths.enumerated() {
+            let attrs = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: index, section: 0))
+            attrs.frame = CGRect(x: x, y: 0, width: width, height: height)
+            cachedAttributes.append(attrs)
+            x += width + itemSpacing
+        }
+        contentWidth = itemWidths.isEmpty ? 0 : (x - itemSpacing + horizontalInset)
+    }
+
+    override var collectionViewContentSize: CGSize {
+        CGSize(width: contentWidth, height: cachedHeight)
+    }
+
+    override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
+        guard !cachedAttributes.isEmpty else { return [] }
+        // 二分找到第一个 frame.maxX >= rect.minX 的候选
+        var lo = 0
+        var hi = cachedAttributes.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cachedAttributes[mid].frame.maxX < rect.minX {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var visible: [UICollectionViewLayoutAttributes] = []
+        var i = lo
+        while i < cachedAttributes.count && cachedAttributes[i].frame.minX <= rect.maxX {
+            visible.append(cachedAttributes[i])
+            i += 1
+        }
+        return visible
+    }
+
+    override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+        guard cachedAttributes.indices.contains(indexPath.item) else { return nil }
+        return cachedAttributes[indexPath.item]
+    }
+
+    override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
+        abs(newBounds.height - cachedHeight) > 0.5
     }
 }
 

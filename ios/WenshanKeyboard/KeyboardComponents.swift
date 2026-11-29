@@ -195,6 +195,8 @@ final class KeyPreviewView: UIView {
 
         label.textAlignment = .center
         label.textColor = .label
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.55
         addSubview(label)
     }
 
@@ -215,7 +217,8 @@ final class KeyPreviewView: UIView {
         label.font = font
         label.textColor = highlighted ? KeyboardPalette.accent : .label
 
-        let headWidth = max(keyFrame.width + 20, 50)
+        let minHeadWidth: CGFloat = text.count > 1 ? 58 : 50
+        let headWidth = max(keyFrame.width + (text.count > 1 ? 24 : 20), minHeadWidth)
         let headHeight = max(keyFrame.height + 10, 50)
         let neckHeight: CGFloat = 10
         let containerWidth = max(container.bounds.width, keyFrame.maxX + 4)

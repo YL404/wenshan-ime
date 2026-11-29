@@ -276,7 +276,7 @@ final class KeyboardModel {
     /// 候选条横向滚动时按需取后续候选，不改当前页。
     func moreCandidates(after currentCount: Int) -> (items: [String], hasMore: Bool) {
         guard phase == .ready, isComposing else { return ([], false) }
-        return bridge.candidates(upTo: currentCount + max(pageSize, 12))
+        return bridge.candidates(upTo: currentCount + max(pageSize, 36))
     }
 
     /// 切换标点全角/半角。切换结果写在规则层，键盘只负责显示。

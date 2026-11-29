@@ -224,10 +224,6 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.onManage = { [weak self] index, pin in
             self?.manageCandidate(index, pin: pin)
         }
-        toolbarBar.onToggleFullWidth = { [weak self] in
-            guard let self else { return }
-            self.apply(self.model.toggleFullWidth())
-        }
         toolbarBar.onDismiss = { [weak self] in
             self?.setOverlay(.none)
             self?.dismissKeyboard()
@@ -517,10 +513,12 @@ final class KeyboardViewController: UIInputViewController {
         case .failed(let reason):
             toolbarBar.setStatus("词表加载失败", isError: true, hint: reason)
         case .ready:
-            toolbarBar.setStatus(model.mode == .chinese ? "中文" : "English")
+            if model.mode == .chinese {
+                toolbarBar.setStatus(model.fullWidth ? "中文 · 全角" : "中文 · 半角")
+            } else {
+                toolbarBar.setStatus("English")
+            }
         }
-        toolbarBar.setFullWidth(model.fullWidth)
-        toolbarBar.setFullWidthEnabled(model.phase == .ready)
 
         if !composing {
             dismissOverlay(.candidates)
@@ -529,13 +527,20 @@ final class KeyboardViewController: UIInputViewController {
 
     private func updateKeys() {
         let chinese = model.mode == .chinese
+        let fullWidth = model.fullWidth
+        let widthState = fullWidth ? "全角标点" : "半角标点"
         keyGrid.updateDynamicStates(
             shiftTitle: model.shift == .locked ? "⇪" : "⇧",
             shiftActive: model.shift.isActive,
             modeTitle: chinese ? "中" : "英",
-            modeAccessibilityLabel: chinese ? "中文模式，点击切换英文" : "英文模式，点击切换中文",
+            modeSubTitle: fullWidth ? "全" : "半",
+            modePullDownPreview: fullWidth ? "半角" : "全角",
+            modeAccessibilityLabel: chinese
+                ? "中文模式，\(widthState)，点击切换英文"
+                : "英文模式，\(widthState)，点击切换中文",
+            fullWidthChinese: chinese && fullWidth,
             punctuationTitle: chinese ? "，\n。" : ".\n,",
-            punctuationPreview: chinese ? (model.fullWidth ? "，" : ",") : ".",
+            punctuationPreview: chinese ? (fullWidth ? "，" : ",") : ".",
             punctuationAccessibilityLabel: chinese ? "逗号，双击句号" : "句号，长按逗号",
             returnTitle: model.returnKeyTitle,
             returnProminent: model.isReturnKeyProminent)
@@ -614,6 +619,8 @@ final class KeyboardViewController: UIInputViewController {
                 KeyboardSettings.lastMode = model.mode == .chinese ? "chinese" : "english"
             }
             apply(outcome)
+        case .toggleFullWidth:
+            apply(model.toggleFullWidth())
         case .showNumbers:
             showLayer(.numbers)
         case .showLetters:
@@ -714,12 +721,12 @@ private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let candidateBar,
+           let target = candidateBar.hitTarget(for: convert(point, to: candidateBar), with: event) {
+            return target
+        }
         let hit = super.hitTest(point, with: event)
-        if hit == nil || hit === self || hit === rootView || hit === topBar || hit === candidateBar {
-            if let candidateBar,
-               let target = candidateBar.edgeScrollTarget(for: convert(point, to: candidateBar)) {
-                return target
-            }
+        if hit == nil || hit === self || hit === rootView || hit === topBar {
             if let keyGrid,
                keyGrid.isUserInteractionEnabled,
                keyGrid.alpha > 0.01 {
