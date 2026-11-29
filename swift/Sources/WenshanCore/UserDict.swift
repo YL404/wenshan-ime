@@ -1,9 +1,11 @@
 import Foundation
 
-/// 自造词的排序权重。用户明确教过的词，层内直接排最前，但要低于「整段
-/// 匹配」那一层，所以只放在权重区。
-let userWeight: UInt32 = 1_000_000_000
-/// 候选菜单置顶的词权重更高，排在普通自造词之前。
+/// 自造词的初始排序权重。高于词库中所有多字词静权（约 208 万），让刚学到的词
+/// 立刻排在首位，同时远低于 Freq 词频加权封顶（5000 万），避免误造词终身锁死首位。
+let userWeight: UInt32 = 2_500_000
+/// 只读自定义短语（phrases.tsv）的权重，保持排在词库候选之前。
+let phraseWeight: UInt32 = 1_000_000_000
+/// 候选菜单置顶的词权重更高，排在普通自造词和常规词频加权之前。
 let pinnedWeight: UInt32 = 1_500_000_000
 
 /// 用户自造词表：编码 + 词。数量少，线性查就够。
@@ -55,10 +57,10 @@ public final class UserDict {
         return u
     }
 
-    /// 记一个自造词。同一编码同一词条只留一份。
+    /// 记一个自造词。仅接受合规的中文双拼条目（每字两键小写），同编码同词条只留一份。
     @discardableResult
     public func add(code: String, text: String) -> Bool {
-        guard code.utf8.count >= 4, !text.isEmpty else { return false }
+        guard isValidChineseUserEntry(code: code, text: text, minCodeLen: 4) else { return false }
         for e in entries where e.code == code && e.text == text {
             return false
         }
@@ -70,13 +72,29 @@ public final class UserDict {
     /// 记一个用户学入的英文词（3 个字母起，按小写编码存储）。
     @discardableResult
     public func addEnglish(code: String, text: String) -> Bool {
-        guard code.utf8.count >= 3, isASCIIWord(text) else { return false }
+        guard code.utf8.count >= 3, isASCIIWord(text), code == text.lowercased() else { return false }
         for e in entries where e.code == code && e.text == text {
             return false
         }
         entries.append(Entry(code: code, text: text, weight: userWeight))
         dirty += 1
         return true
+    }
+
+    /// 清理历史遗留的不合法自造词条目（如编码长度与字数不符的中文条目），
+    /// 命中时标脏以便下次落盘自动修复磁盘文件。
+    @discardableResult
+    func pruneInvalidEntries() -> Int {
+        let before = entries.count
+        entries.removeAll { e in
+            if isASCIIWord(e.text) {
+                return !(e.code.utf8.count >= 2 && e.code == e.text.lowercased())
+            }
+            return !isValidChineseUserEntry(code: e.code, text: e.text, minCodeLen: 2)
+        }
+        let removed = before - entries.count
+        if removed > 0 { dirty += 1 }
+        return removed
     }
 
     /// 是否已包含完全相同的「编码 + 文本」。
@@ -96,6 +114,11 @@ public final class UserDict {
     @discardableResult
     public func pin(_ text: String, code: String) -> Bool {
         guard !text.isEmpty, !code.isEmpty else { return false }
+        if isASCIIWord(text) {
+            guard code.utf8.count >= 2, code == text.lowercased() else { return false }
+        } else {
+            guard isValidChineseUserEntry(code: code, text: text, minCodeLen: 2) else { return false }
+        }
         let topOther = entries
             .filter { $0.code == code && $0.text != text }
             .map(\.weight)
@@ -135,28 +158,37 @@ public final class UserDict {
 
     /// 返回编码以 prefix 开头的词条（供自定义短语 phrases.tsv 使用，含英文/邮箱等）。
     func lookup(_ prefix: [UInt8], _ limit: Int, _ f: Freq?) -> [Candidate] {
-        lookupEntries(prefix, limit, f, skipASCIIWords: false)
+        lookupEntries(prefix, limit, f, isPhrases: true, dict: nil)
     }
 
-    /// 返回编码以 prefix 开头的中文自造词，跳过纯英文词条免得污染双拼查词。
-    func lookupChinese(_ prefix: [UInt8], _ limit: Int, _ f: Freq?) -> [Candidate] {
-        lookupEntries(prefix, limit, f, skipASCIIWords: true)
+    /// 返回编码以 prefix 开头的中文自造词，跳过纯英文词条、不合法脏条目以及词库已收录的非置顶词。
+    func lookupChinese(_ prefix: [UInt8], _ limit: Int, _ f: Freq?, dict: Dict? = nil) -> [Candidate] {
+        lookupEntries(prefix, limit, f, isPhrases: false, dict: dict)
     }
 
     private func lookupEntries(
-        _ prefix: [UInt8], _ limit: Int, _ f: Freq?, skipASCIIWords: Bool
+        _ prefix: [UInt8], _ limit: Int, _ f: Freq?, isPhrases: Bool, dict: Dict?
     ) -> [Candidate] {
         guard !prefix.isEmpty, limit > 0 else { return [] }
         let p = String(decoding: prefix, as: UTF8.self)
         var out: [Candidate] = []
         for e in entries where e.code.hasPrefix(p) {
-            if skipASCIIWords && isASCIIWord(e.text) { continue }
+            if !isPhrases {
+                if isASCIIWord(e.text) { continue }
+                if !isValidChineseUserEntry(code: e.code, text: e.text, minCodeLen: 2) { continue }
+                if e.weight < pinnedWeight, let dict,
+                   dict.containsExact(Array(e.code.utf8), e.text)
+                {
+                    continue
+                }
+            }
             let codeLen = e.code.utf8.count
+            let weight = isPhrases ? max(e.weight, phraseWeight) : e.weight
             out = insertCandidate(
                 out,
                 Candidate(
                     e.text, codeLen,
-                    candidateScore(e.weight, codeLen, prefix.count)
+                    candidateScore(weight, codeLen, prefix.count)
                         + (f?.boost(e.text, code: e.code) ?? 0),
                     code: e.code),
                 limit)
@@ -246,4 +278,19 @@ func isASCIIWord(_ text: String) -> Bool {
         ($0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z"))
             || ($0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z"))
     }
+}
+
+/// 中文自造词编码不变量：纯小写 ASCII、偶数长度、且严格每字两键（纯汉字）。
+func isValidChineseUserEntry(code: String, text: String, minCodeLen: Int = 2) -> Bool {
+    let codeBytes = code.utf8
+    guard codeBytes.count >= minCodeLen,
+          codeBytes.count % 2 == 0,
+          codeBytes.allSatisfy({ $0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z") })
+    else { return false }
+    let scalars = text.unicodeScalars
+    guard !scalars.isEmpty,
+          scalars.count * 2 == codeBytes.count,
+          scalars.allSatisfy({ $0.value >= 0x80 && $0.properties.isIdeographic })
+    else { return false }
+    return true
 }

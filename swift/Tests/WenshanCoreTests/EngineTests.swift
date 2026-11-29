@@ -1147,4 +1147,153 @@ final class EngineTests: XCTestCase {
         typeKeys(e, "lgjgdeffxi")
         XCTAssertEqual(e.candidates.first?.text, "冷静地分析")
     }
+
+    /// 历史脏自造词（编码长度与字数不符）加载时自动剔除，不再霸占整段候选首位；
+    /// 合法中文/英文自造词正常保留，且不影响自定义短语 phrases.tsv。
+    func testUserDictPrunesInvalidEntriesOnAttach() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("userdict.tsv").path
+        let raw = """
+            woxdzl\t我想
+            duutu\t读图
+            gkldktrry\t高亮块
+            dierpy\t第二瓶
+            agy\tagy
+            """
+        try raw.write(toFile: path, atomically: true, encoding: .utf8)
+
+        let d = buildDict([
+            Entry(code: "woxd", text: "我想", weight: 126_099),
+            Entry(code: "woxdzl", text: "我想在", weight: 970),
+            Entry(code: "woxdzl", text: "我想再", weight: 873),
+        ])
+        let u = UserDict.load(path)
+        let e = Engine(dict: d)
+        e.setUserDict(u)
+
+        XCTAssertEqual(u.entries.map(\.code), ["dierpy", "agy"])
+        typeKeys(e, "woxdzl")
+        XCTAssertEqual(e.candidates.first?.text, "我想在")
+
+        try e.save(force: true)
+        let reloaded = UserDict.load(path)
+        XCTAssertEqual(reloaded.entries.map(\.code), ["dierpy", "agy"])
+    }
+
+    /// 邻键纠错单字、末尾奇数单键简码、词库已有整词都不应污染自造词表；
+    /// 连续单字遇 ju/qu/xu/yu 时按规范 ü 编码归一化写入。
+    func testUserDictLearningGuardsAgainstTypoOddTailAndDuplicates() {
+        let d = buildDict([
+            Entry(code: "kj", text: "看", weight: 500_000),
+            Entry(code: "wo", text: "我", weight: 500_000),
+            Entry(code: "xd", text: "想", weight: 400_000),
+            Entry(code: "zl", text: "在", weight: 600_000),
+            Entry(code: "ni", text: "你", weight: 500_000),
+            Entry(code: "hk", text: "好", weight: 400_000),
+            Entry(code: "nihk", text: "你好", weight: 900_000),
+            Entry(code: "ji", text: "继", weight: 300_000),
+            Entry(code: "xv", text: "续", weight: 300_000),
+        ])
+        let u = UserDict(entries: [])
+        let e = Engine(dict: d)
+        e.setUserDict(u)
+
+        // 1. 邻键纠错（jk -> kj「看」）不能写进 kjjk -> 看看。
+        typeKeys(e, "kjjk")
+        guard let k1 = findText(e, "看") else { return XCTFail("选不到第一个「看」") }
+        XCTAssertTrue(e.select(k1).1)
+        // 剩余 jk 靠纠错出「看」，选完不应写入自造词。
+        guard let k2 = findText(e, "看") else { return XCTFail("剩 jk 应由纠错给出「看」") }
+        XCTAssertTrue(e.select(k2).1)
+        XCTAssertEqual(u.count, 0, "纠错单字不应学成自造词: \(u.entries)")
+
+        // 2. 末尾剩 1 键选单键简码（woxdz -> 我 + 想 + 在）不能写入 5 键脏码。
+        e.reset()
+        typeKeys(e, "woxdz")
+        for ch in ["我", "想", "在"] {
+            guard let idx = findText(e, ch) else { return XCTFail("选不到 \(ch)") }
+            XCTAssertTrue(e.select(idx).1)
+        }
+        XCTAssertEqual(u.count, 0, "单键简码补尾不应写入奇数编码: \(u.entries)")
+
+        // 3. 词库里已有整词「你好」，逐字选完也不应重复塞进自造词表。
+        e.reset()
+        typeKeys(e, "nihk")
+        for ch in ["你", "好"] {
+            guard let idx = findText(e, ch) else { return XCTFail("选不到 \(ch)") }
+            XCTAssertTrue(e.select(idx).1)
+        }
+        XCTAssertEqual(u.count, 0, "词库已有词不应重复写入自造词: \(u.entries)")
+
+        // 4. 连续单字输入 jixu 时按规范编码 jixv 写入。
+        e.reset()
+        typeKeys(e, "jixu")
+        for ch in ["继", "续"] {
+            guard let idx = findText(e, ch) else { return XCTFail("选不到 \(ch)") }
+            XCTAssertTrue(e.select(idx).1)
+        }
+        XCTAssertEqual(u.entries.map(\.code), ["jixv"])
+        XCTAssertEqual(u.entries.map(\.text), ["继续"])
+    }
+
+    /// 长缓冲下置顶短词只绑定该词自己的编码，不污染长缓冲；纠错词不允许置顶。
+    func testManagePinUsesCandidateOwnCodeAndRejectsTypo() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let d = buildDict([
+            Entry(code: "woxd", text: "我想", weight: 126_099),
+            Entry(code: "woxdzl", text: "我想在", weight: 970),
+            Entry(code: "kj", text: "看", weight: 500_000),
+        ])
+        let u = UserDict(path: dir.appendingPathComponent("userdict.tsv").path)
+        let e = Engine(dict: d)
+        e.setUserDict(u)
+
+        typeKeys(e, "woxdzl")
+        XCTAssertTrue(e.manage("我想", pin: true))
+        XCTAssertEqual(u.entries.first?.code, "woxd")
+        XCTAssertEqual(e.candidates.first?.text, "我想在", "置顶短词不能抢占 6 键整词首位")
+
+        e.reset()
+        typeKeys(e, "jk")
+        XCTAssertEqual(e.candidates.first?.text, "看")
+        XCTAssertFalse(e.manage("看", pin: true), "纠错候选不应按错码置顶")
+    }
+
+    /// 普通自造词刚学入时排首位，但高频选中词库同音词后能自然反超；
+    /// 词库已收录的非置顶冗余自造词不再人为抬权。
+    func testUserDictWeightCanBeOutrankedByFreqAndSkipsRedundantDictWord() {
+        let d = buildDict([
+            Entry(code: "hwds", text: "滑动", weight: 5_545),
+            Entry(code: "lopj", text: "罗盘", weight: 1_058),
+            Entry(code: "lopj", text: "落盘", weight: 914),
+        ])
+        let u = UserDict(entries: [
+            UserDict.Entry(code: "hwds", text: "划动"),
+            UserDict.Entry(code: "lopj", text: "落盘"),
+        ])
+        let f = Freq()
+        let e = Engine(dict: d)
+        e.setUserDict(u)
+        e.setFreq(f)
+
+        // 1. 刚学入的「划动」冷启动排首位，但选 3 次「滑动」后「滑动」自然反超。
+        typeKeys(e, "hwds")
+        XCTAssertEqual(e.candidates.first?.text, "划动")
+        for _ in 0..<3 {
+            e.reset()
+            typeKeys(e, "hwds")
+            guard let idx = findText(e, "滑动") else { return XCTFail("选不到 滑动") }
+            XCTAssertTrue(e.select(idx).1)
+        }
+        e.reset()
+        typeKeys(e, "hwds")
+        XCTAssertEqual(e.candidates.first?.text, "滑动")
+
+        // 2. 「落盘」已在词库中且未置顶，不应凭 userWeight 压过词库更高权的「罗盘」。
+        e.reset()
+        typeKeys(e, "lopj")
+        XCTAssertEqual(e.candidates.first?.text, "罗盘")
+    }
 }

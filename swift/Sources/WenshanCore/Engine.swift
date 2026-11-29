@@ -56,8 +56,11 @@ public final class Engine {
     /// 挂上用户词频表，之后选词会累计、候选会按使用习惯重排。
     public func setFreq(_ f: Freq) { freq = f }
 
-    /// 挂上自造词表。
-    public func setUserDict(_ u: UserDict) { user = u }
+    /// 挂上自造词表，并清理历史遗留的不合法条目。
+    public func setUserDict(_ u: UserDict) {
+        u.pruneInvalidEntries()
+        user = u
+    }
 
     /// 挂上只读的自定义短语表。它和自造词共用格式，但不会被写回。
     public func setPhrases(_ p: UserDict) { phrases = p }
@@ -65,7 +68,7 @@ public final class Engine {
     /// 挂上独立英文词表。中文态字母串会补充英文候选，不影响主词表查询。
     public func setEnglishDict(_ d: EnglishDict) { english = d }
 
-    /// 候选长按菜单：把词置顶到当前编码，或从自造词和词频里删掉。
+    /// 候选长按菜单：把词置顶到对应编码，或从自造词和词频里删掉。
     /// 改动后立刻重建候选并落盘。
     @discardableResult
     public func manage(_ text: String, pin: Bool) -> Bool {
@@ -74,8 +77,9 @@ public final class Engine {
         let rawBuf = String(decoding: buf, as: UTF8.self)
         let lowerBuf = rawBuf.lowercased()
         if pin {
-            let code = isASCIIWord(text) ? text.lowercased() : rawBuf
-            changed = user?.pin(text, code: code) ?? false
+            if let code = pinCode(for: text) {
+                changed = user?.pin(text, code: code) ?? false
+            }
         } else {
             changed = (freq?.remove(text) ?? false) || changed
             changed = (freq?.removeMixPref(lowerBuf, isEnglish: isASCIIWord(text)) ?? false) || changed
@@ -86,6 +90,45 @@ public final class Engine {
             try? save(force: true)
         }
         return changed
+    }
+
+    /// 解析置顶目标应绑定的规范编码：优先取候选自身编码并排除纠错词，避免把长缓冲错绑到短词上。
+    private func pinCode(for text: String) -> String? {
+        if isASCIIWord(text) {
+            let lower = text.lowercased()
+            return lower.utf8.count >= 2 ? lower : nil
+        }
+        let scalars = text.unicodeScalars
+        guard !scalars.isEmpty,
+              scalars.allSatisfy({ $0.value >= 0x80 && $0.properties.isIdeographic })
+        else { return nil }
+        let expectedLen = scalars.count * 2
+
+        if let cand = stream.first(where: { $0.text == text }) {
+            guard cand.score >> 40 != Int64(tierTypo) else { return nil }
+            let candCode = cand.code.lowercased()
+            if candCode.utf8.count == expectedLen,
+               isValidChineseUserEntry(code: candCode, text: text, minCodeLen: 2)
+            {
+                let bytes = Array(candCode.utf8)
+                return String(decoding: umlautVariant(bytes) ?? bytes, as: UTF8.self)
+            }
+            if scalars.count == 1, candCode.utf8.count > 2 {
+                let prefix2 = String(candCode.prefix(2))
+                if isValidChineseUserEntry(code: prefix2, text: text, minCodeLen: 2) {
+                    let bytes = Array(prefix2.utf8)
+                    return String(decoding: umlautVariant(bytes) ?? bytes, as: UTF8.self)
+                }
+            }
+            return nil
+        }
+
+        let lowerBytes = Array(String(decoding: buf, as: UTF8.self).lowercased().utf8)
+        let norm = String(decoding: umlautVariant(lowerBytes) ?? lowerBytes, as: UTF8.self)
+        guard norm.utf8.count == expectedLen,
+              isValidChineseUserEntry(code: norm, text: text, minCodeLen: 2)
+        else { return nil }
+        return norm
     }
 
     /// 这一轮缓冲要不要查英文词表。中文态字母输入由 Session 打开，
@@ -193,7 +236,11 @@ public final class Engine {
     /// 词频、自造词、短语或热区校准文件被别的进程改过或删掉时重新读盘。
     public func reloadIfChangedOnDisk() {
         if let f = freq, f.changedOnDisk { freq = Freq.load(f.path) }
-        if let u = user, u.changedOnDisk { user = UserDict.load(u.path) }
+        if let u = user, u.changedOnDisk {
+            let loaded = UserDict.load(u.path)
+            loaded.pruneInvalidEntries()
+            user = loaded
+        }
         if let p = phrases, p.changedOnDisk { phrases = UserDict.load(p.path) }
         if let c = touchCalibration, c.changedOnDisk { touchCalibration = TouchCalibration.load(c.path) }
     }
@@ -392,28 +439,34 @@ public final class Engine {
                 learnedText = text
             }
         }
-        // 连续单字选词说明词库里没有这个词，组合结束后记成自造词。
-        // 编码只取这串单字自己占用的按键，不能带上前面选过的多字词。
-        if c.codeLen == 2 {
+        // 连续单字选词与分步选词共用同一套纯中文双拼守卫：排除纠错词、英文、
+        // 以词定字、未打全的奇数简码与辅码，避免脏编码写进 userdict.tsv。
+        let tier = c.score >> 40
+        let stepScalars = text.unicodeScalars
+        let stepCode = Array(buf.prefix(used))
+        let isPureChineseStep = pick == nil
+            && tier != Int64(tierTypo)
+            && tier != Int64(tierEnglishExact)
+            && tier != Int64(tierEnglishRaw)
+            && c.codeLen <= buf.count
+            && used % 2 == 0
+            && !stepScalars.isEmpty
+            && stepScalars.count * 2 == used
+            && stepCode.allSatisfy { $0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z") }
+            && stepScalars.allSatisfy { $0.value >= 0x80 && $0.properties.isIdeographic }
+        if isPureChineseStep && used == 2 {
             singles += 1
             picked.append(contentsOf: text.utf8)
-            pickedCode.append(contentsOf: buf.prefix(used))
+            pickedCode.append(contentsOf: stepCode)
         } else {
             singles = 0
             picked.removeAll(keepingCapacity: true)
             pickedCode.removeAll(keepingCapacity: true)
         }
-        let stepScalars = text.unicodeScalars
-        let isPureChineseStep = pick == nil
-            && c.codeLen <= buf.count
-            && used % 2 == 0
-            && !stepScalars.isEmpty
-            && stepScalars.count * 2 == used
-            && stepScalars.allSatisfy { $0.value >= 0x80 && $0.properties.isIdeographic }
         if sessionValid && isPureChineseStep {
             sessionSteps += 1
             sessionText.append(contentsOf: text.utf8)
-            sessionCode.append(contentsOf: buf.prefix(used))
+            sessionCode.append(contentsOf: stepCode)
         } else {
             sessionValid = false
         }
@@ -442,11 +495,14 @@ public final class Engine {
         bufTouchPoints.removeFirst(min(used, bufTouchPoints.count))
         if buf.isEmpty {
             if singles >= 2 && pickedCode.count >= 4 {
-                let cStr = String(decoding: pickedCode, as: UTF8.self)
+                let code = umlautVariant(pickedCode) ?? pickedCode
                 let tStr = String(decoding: picked, as: UTF8.self)
-                if user?.add(code: cStr, text: tStr) == true {
-                    learnedCode = cStr
-                    learnedText = tStr
+                if !(dict?.containsExact(code, tStr) ?? false) {
+                    let cStr = String(decoding: code, as: UTF8.self)
+                    if user?.add(code: cStr, text: tStr) == true {
+                        learnedCode = cStr
+                        learnedText = tStr
+                    }
                 }
             } else if sessionValid && sessionSteps == 2 && sessionCode.count == 6 {
                 let code = umlautVariant(sessionCode) ?? sessionCode
@@ -909,7 +965,7 @@ public final class Engine {
             cands = mergeCandidates(cands, phrases.lookup(buf, limit, freq), limit)
         }
         if let user {
-            cands = mergeCandidates(cands, user.lookupChinese(buf, limit, freq), limit)
+            cands = mergeCandidates(cands, user.lookupChinese(buf, limit, freq, dict: dict), limit)
         }
         return cands
     }
