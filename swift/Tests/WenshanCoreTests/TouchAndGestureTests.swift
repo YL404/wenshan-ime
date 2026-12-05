@@ -51,6 +51,30 @@ final class TouchAndGestureTests: XCTestCase {
         XCTAssertEqual(second.deleteBefore, 1, "删掉刚上屏的 ASCII 逗号")
     }
 
+    func testEnglishModeRepeatPunctuationStaysASCII() {
+        let (s, d) = withDoc("")
+        s.smartPunctuation = true
+        s.setMode(.english)
+        for ch in [".", ",", ":"] {
+            let first = s.direct(ch)
+            XCTAssertEqual(first.text, ch)
+            XCTAssertEqual(first.deleteBefore, 0)
+            d.insert(first.text)
+            let second = s.direct(ch)
+            XCTAssertEqual(second.text, ch, "英文模式下连续输入 \(ch) 不应转为中文标点")
+            XCTAssertEqual(second.deleteBefore, 0)
+            d.insert(second.text)
+        }
+        // 中英切换应清空未触发的智能标点快照，避免跨模式误改写。
+        s.setMode(.chinese)
+        s.spaceRevertsPunctuation = true
+        let cjkComma = s.punctuate(UInt8(ascii: ","))
+        XCTAssertEqual(cjkComma.text, "，")
+        d.insert(cjkComma.text)
+        _ = s.toggleMode()
+        XCTAssertFalse(s.space().consumed, "切到英文模式后空格不应改写之前的中文标点")
+    }
+
     func testSpaceRevertsPunctuation() {
         let (s, d) = withDoc("")
         s.spaceRevertsPunctuation = true

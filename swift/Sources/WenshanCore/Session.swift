@@ -206,7 +206,7 @@ public final class Session {
             out += " "
         }
         let inserted = text
-        if smartPunctuation, inserted.unicodeScalars.count == 1,
+        if mode == .chinese, smartPunctuation, inserted.unicodeScalars.count == 1,
            let scalar = inserted.unicodeScalars.first, scalar.value < 0x80 {
             let ch = UInt8(scalar.value)
             if Self.repeatablePuncts.contains(ch) {
@@ -440,6 +440,8 @@ public final class Session {
         } else {
             mode = .chinese
         }
+        lastASCIIDirect = nil
+        lastCJKPunct = nil
         return result(out, true)
     }
 
