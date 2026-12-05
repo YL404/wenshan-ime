@@ -77,21 +77,60 @@ final class KeyGridView: UIView {
         }
     }
 
+    struct DynamicKeyState: Equatable {
+        var shiftTitle: String
+        var shiftActive: Bool
+        var modeTitle: String
+        var modeSubTitle: String
+        var modePullDownPreview: String
+        var modeAccessibilityLabel: String
+        var fullWidthChinese: Bool
+        var punctuationTitle: String
+        var punctuationPreview: String
+        var punctuationAccessibilityLabel: String
+        var returnTitle: String
+        var returnProminent: Bool
+    }
+
+    @MainActor
+    private final class LayerBundle {
+        let container: UIView
+        var rowSpecs: [KeyRowSpec]
+        var slots: [KeySlot]
+        var rowRanges: [Range<Int>]
+        var lastLaidOutBounds: CGRect = .zero
+        var lastDynamicState: DynamicKeyState?
+
+        init(container: UIView, rowSpecs: [KeyRowSpec], slots: [KeySlot], rowRanges: [Range<Int>]) {
+            self.container = container
+            self.rowSpecs = rowSpecs
+            self.slots = slots
+            self.rowRanges = rowRanges
+        }
+    }
+
     private var metrics = KeyboardMetrics.make(screen: .zero, width: 0, isPad: false, isFloating: false)
     private var layerKind: KeyboardLayer = .letters
-    private var rowSpecs: [KeyRowSpec] = []
-    private var slots: [KeySlot] = []
-    private var rowRanges: [Range<Int>] = []
+    private var cachedMetrics: KeyboardMetrics?
+    private var cachedShowsGlobeKey: Bool?
+    private var layerCache: [KeyboardLayer: LayerBundle] = [:]
+    private var currentLayer: LayerBundle?
     private var activeTouches: [ActiveTouch] = []
     private var previewTouchID: ObjectIdentifier?
     private var trackpadActive = false
-    private var lastLaidOutBounds: CGRect = .zero
+
+    private var rowSpecs: [KeyRowSpec] { currentLayer?.rowSpecs ?? [] }
+    private var slots: [KeySlot] {
+        get { currentLayer?.slots ?? [] }
+        set { currentLayer?.slots = newValue }
+    }
+    private var rowRanges: [Range<Int>] { currentLayer?.rowRanges ?? [] }
 
     /// 供第二期盲打热区校准注入的按字母归一化偏移（可选）。
     var calibratedCenterProvider: ((UInt8, CGRect) -> CGPoint)?
 
-    private static let pullDownThreshold: CGFloat = 16
-    private static let bottomRowPullDownThreshold: CGFloat = 12
+    private static let pullDownThreshold: CGFloat = 20
+    private static let bottomRowPullDownThreshold: CGFloat = 14
     private static let spaceLongPressDelay: TimeInterval = 0.28
     private static let defaultLongPressDelay: TimeInterval = 0.42
     private static let deleteRepeatDelay: TimeInterval = 0.25
@@ -123,61 +162,89 @@ final class KeyGridView: UIView {
     // MARK: - 配置与动态状态更新
 
     func configure(layer: KeyboardLayer, metrics: KeyboardMetrics, showsGlobeKey: Bool) {
-        cancelAllTouches()
+        let geometryChanged = cachedMetrics != metrics || cachedShowsGlobeKey != showsGlobeKey
+        if geometryChanged {
+            cancelAllTouches()
+            for bundle in layerCache.values {
+                bundle.container.removeFromSuperview()
+            }
+            layerCache.removeAll()
+            currentLayer = nil
+            cachedMetrics = metrics
+            cachedShowsGlobeKey = showsGlobeKey
+            self.metrics = metrics
+        } else if layer == layerKind, currentLayer != nil {
+            return
+        } else {
+            cancelAllTouches()
+            currentLayer?.container.isHidden = true
+        }
+
         self.layerKind = layer
-        self.metrics = metrics
-        self.rowSpecs = KeyLayoutBuilder(metrics: metrics, showsGlobeKey: showsGlobeKey).build(layer)
-        rebuildKeyViews()
-        lastLaidOutBounds = .zero
-        setNeedsLayout()
+        if let cached = layerCache[layer] {
+            cached.container.isHidden = false
+            currentLayer = cached
+            if cached.lastLaidOutBounds != bounds {
+                setNeedsLayout()
+            } else if layer == .letters {
+                reportLetterGeometry()
+            }
+        } else {
+            let specs = KeyLayoutBuilder(metrics: metrics, showsGlobeKey: showsGlobeKey).build(layer)
+            let bundle = buildLayerBundle(rowSpecs: specs)
+            addSubview(bundle.container)
+            layerCache[layer] = bundle
+            currentLayer = bundle
+            setNeedsLayout()
+        }
     }
 
-    func updateDynamicStates(
-        shiftTitle: String,
-        shiftActive: Bool,
-        modeTitle: String,
-        modeSubTitle: String,
-        modePullDownPreview: String,
-        modeAccessibilityLabel: String,
-        fullWidthChinese: Bool,
-        punctuationTitle: String,
-        punctuationPreview: String,
-        punctuationAccessibilityLabel: String,
-        returnTitle: String,
-        returnProminent: Bool
-    ) {
-        for i in slots.indices {
-            if let pullDown = slots[i].spec.letterPullDown {
-                let badge = pullDown.badge(fullWidthChinese: fullWidthChinese)
-                let preview = pullDown.preview(fullWidthChinese: fullWidthChinese)
-                slots[i].spec.pullDownText = badge
-                slots[i].spec.pullDownPreviewText = preview
-                slots[i].spec.accessibilityHint = "下拉输入 \(preview)"
-                slots[i].view.setSubTitle(badge)
-                slots[i].view.accessibilityHint = slots[i].spec.accessibilityHint
+    func updateDynamicStates(_ state: DynamicKeyState) {
+        guard let currentLayer, currentLayer.lastDynamicState != state else { return }
+        currentLayer.lastDynamicState = state
+        for i in currentLayer.slots.indices {
+            if let letter = currentLayer.slots[i].spec.keyLetter {
+                let base = String(UnicodeScalar(letter))
+                let displayed = state.shiftActive ? base.uppercased() : base
+                if currentLayer.slots[i].spec.title != displayed {
+                    currentLayer.slots[i].spec.title = displayed
+                    currentLayer.slots[i].spec.previewText = displayed
+                    currentLayer.slots[i].view.setTitle(displayed)
+                }
             }
-            switch slots[i].spec.identifier {
+            if let pullDown = currentLayer.slots[i].spec.letterPullDown {
+                let badge = pullDown.badge(fullWidthChinese: state.fullWidthChinese)
+                if currentLayer.slots[i].spec.pullDownText != badge {
+                    let preview = pullDown.preview(fullWidthChinese: state.fullWidthChinese)
+                    currentLayer.slots[i].spec.pullDownText = badge
+                    currentLayer.slots[i].spec.pullDownPreviewText = preview
+                    currentLayer.slots[i].spec.accessibilityHint = "下拉输入 \(preview)"
+                    currentLayer.slots[i].view.setSubTitle(badge)
+                    currentLayer.slots[i].view.accessibilityHint = currentLayer.slots[i].spec.accessibilityHint
+                }
+            }
+            switch currentLayer.slots[i].spec.identifier {
             case "key_shift":
-                slots[i].spec.title = shiftTitle
-                slots[i].view.setTitle(shiftTitle)
-                slots[i].view.setActive(shiftActive)
+                currentLayer.slots[i].spec.title = state.shiftTitle
+                currentLayer.slots[i].view.setTitle(state.shiftTitle)
+                currentLayer.slots[i].view.setActive(state.shiftActive)
             case "key_mode":
-                slots[i].spec.title = modeTitle
-                slots[i].spec.pullDownText = modeSubTitle
-                slots[i].spec.pullDownPreviewText = modePullDownPreview
-                slots[i].view.setTitle(modeTitle)
-                slots[i].view.setSubTitle(modeSubTitle)
-                slots[i].view.accessibilityLabel = modeAccessibilityLabel
+                currentLayer.slots[i].spec.title = state.modeTitle
+                currentLayer.slots[i].spec.pullDownText = state.modeSubTitle
+                currentLayer.slots[i].spec.pullDownPreviewText = state.modePullDownPreview
+                currentLayer.slots[i].view.setTitle(state.modeTitle)
+                currentLayer.slots[i].view.setSubTitle(state.modeSubTitle)
+                currentLayer.slots[i].view.accessibilityLabel = state.modeAccessibilityLabel
             case "key_punctuation":
-                slots[i].spec.title = punctuationTitle
-                slots[i].spec.previewText = punctuationPreview
-                slots[i].view.setTitle(punctuationTitle)
-                slots[i].view.accessibilityLabel = punctuationAccessibilityLabel
+                currentLayer.slots[i].spec.title = state.punctuationTitle
+                currentLayer.slots[i].spec.previewText = state.punctuationPreview
+                currentLayer.slots[i].view.setTitle(state.punctuationTitle)
+                currentLayer.slots[i].view.accessibilityLabel = state.punctuationAccessibilityLabel
             case "key_return":
-                slots[i].spec.title = returnTitle
-                slots[i].view.setTitle(returnTitle)
-                slots[i].view.accessibilityLabel = returnTitle
-                slots[i].view.setActive(returnProminent)
+                currentLayer.slots[i].spec.title = state.returnTitle
+                currentLayer.slots[i].view.setTitle(state.returnTitle)
+                currentLayer.slots[i].view.accessibilityLabel = state.returnTitle
+                currentLayer.slots[i].view.setActive(state.returnProminent)
             default:
                 break
             }
@@ -185,8 +252,10 @@ final class KeyGridView: UIView {
     }
 
     func refreshAppearance() {
-        for slot in slots {
-            slot.view.refreshAppearance()
+        for bundle in layerCache.values {
+            for slot in bundle.slots {
+                slot.view.refreshAppearance()
+            }
         }
     }
 
@@ -208,15 +277,16 @@ final class KeyGridView: UIView {
 
     // MARK: - 键帽构建与手工几何布局
 
-    private func rebuildKeyViews() {
-        for slot in slots {
-            slot.view.removeFromSuperview()
-        }
-        slots.removeAll(keepingCapacity: true)
-        rowRanges.removeAll(keepingCapacity: true)
+    private func buildLayerBundle(rowSpecs: [KeyRowSpec]) -> LayerBundle {
+        let container = UIView()
+        container.isUserInteractionEnabled = false
+        container.backgroundColor = .clear
+
+        var builtSlots: [KeySlot] = []
+        var builtRanges: [Range<Int>] = []
 
         for (rowIndex, row) in rowSpecs.enumerated() {
-            let start = slots.count
+            let start = builtSlots.count
             for (colIndex, spec) in row.keys.enumerated() {
                 let cap = KeyCapView(
                     spec: spec,
@@ -228,11 +298,12 @@ final class KeyGridView: UIView {
                     self.delegate?.keyGridDidTriggerKeyFeedback(self)
                     self.delegate?.keyGrid(self, didPerform: spec.action)
                 }
-                addSubview(cap)
-                slots.append(KeySlot(row: rowIndex, col: colIndex, spec: spec, frame: .zero, view: cap))
+                container.addSubview(cap)
+                builtSlots.append(KeySlot(row: rowIndex, col: colIndex, spec: spec, frame: .zero, view: cap))
             }
-            rowRanges.append(start..<slots.count)
+            builtRanges.append(start..<builtSlots.count)
         }
+        return LayerBundle(container: container, rowSpecs: rowSpecs, slots: builtSlots, rowRanges: builtRanges)
     }
 
     private func font(for kind: KeySpec.FontKind) -> UIFont {
@@ -246,17 +317,20 @@ final class KeyGridView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 0, bounds.height > 0, !rowSpecs.isEmpty else { return }
-        if bounds == lastLaidOutBounds { return }
-        lastLaidOutBounds = bounds
+        guard let currentLayer,
+              bounds.width > 0, bounds.height > 0, !currentLayer.rowSpecs.isEmpty
+        else { return }
+        currentLayer.container.frame = bounds
+        if bounds == currentLayer.lastLaidOutBounds { return }
+        currentLayer.lastLaidOutBounds = bounds
 
-        let rowCount = CGFloat(rowSpecs.count)
+        let rowCount = CGFloat(currentLayer.rowSpecs.count)
         let rowGap = metrics.rowGap
         let colGap = metrics.gap
         let rowHeight = max(24, (bounds.height - rowGap * (rowCount - 1)) / rowCount)
 
-        for (rowIndex, rowSpec) in rowSpecs.enumerated() {
-            let range = rowRanges[rowIndex]
+        for (rowIndex, rowSpec) in currentLayer.rowSpecs.enumerated() {
+            let range = currentLayer.rowRanges[rowIndex]
             let count = range.count
             guard count > 0 else { continue }
             let y = CGFloat(rowIndex) * (rowHeight + rowGap)
@@ -271,8 +345,8 @@ final class KeyGridView: UIView {
                 let slotIndex = range.lowerBound + offset
                 let w = widths[offset]
                 let rect = CGRect(x: x, y: y, width: w, height: rowHeight)
-                slots[slotIndex].frame = rect
-                slots[slotIndex].view.frame = rect
+                currentLayer.slots[slotIndex].frame = rect
+                currentLayer.slots[slotIndex].view.frame = rect
                 x += w + colGap
             }
         }
@@ -575,7 +649,7 @@ final class KeyGridView: UIView {
         if spec.pullDownAction != nil, !active.committed {
             let isBottomRow = slots[active.keyIndex].row == rowRanges.count - 1
             let threshold = isBottomRow ? Self.bottomRowPullDownThreshold : Self.pullDownThreshold
-            let slopeRatio: CGFloat = isBottomRow ? 1.0 : 1.1
+            let slopeRatio: CGFloat = isBottomRow ? 1.05 : 1.2
             if !active.isPullDownActive {
                 if dy >= threshold, dy > abs(dx) * slopeRatio {
                     active.isPullDownActive = true
@@ -661,22 +735,26 @@ final class KeyGridView: UIView {
             return
         }
 
-        // 抬手提交延迟键：只要没明显滑出整个键区（宽松边界防误丢键），就执行动作。
+        // 抬手提交延迟键：只要没明显滑出键帽宽松边界（防快打拇指自然偏移丢键），就执行动作。
         let endPoint = touch.location(in: self)
-        let looseFrame = slots[keyIndex].frame.insetBy(dx: -18, dy: -18)
+        let looseFrame = slots[keyIndex].frame.insetBy(dx: -28, dy: -28)
         if looseFrame.contains(endPoint) || spec.keyLetter != nil {
             delegate?.keyGrid(self, didPerform: spec.action)
         }
     }
 
     private func flushDeferredTypingTouches() {
-        for active in activeTouches where !active.committed && !active.didLongPress && !active.isTrackpad && !active.isPullDownActive {
+        for active in activeTouches
+        where !active.committed && !active.didLongPress && !active.isTrackpad && !active.isPullDownActive {
             guard slots.indices.contains(active.keyIndex) else { continue }
             let spec = slots[active.keyIndex].spec
-            if spec.keyLetter != nil || spec.action == .punctuateTap {
+            switch spec.action {
+            case .type, .punctuateTap, .space, .toggleMode:
                 active.committed = true
                 active.invalidateTimers()
                 delegate?.keyGrid(self, didPerform: spec.action)
+            default:
+                break
             }
         }
     }

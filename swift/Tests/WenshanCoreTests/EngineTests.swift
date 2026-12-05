@@ -1296,4 +1296,20 @@ final class EngineTests: XCTestCase {
         typeKeys(e, "lopj")
         XCTAssertEqual(e.candidates.first?.text, "罗盘")
     }
+
+    /// 设置 initialStreamSize 后首次检索直接预拉指定数量候选，且不影响当前页切片大小。
+    func testInitialStreamSizePrefetch() {
+        var entries: [Entry] = []
+        for i in 0..<50 {
+            entries.append(Entry(code: "ni", text: "词\(i)", weight: UInt32(500 - i)))
+        }
+        let e = Engine(dict: buildDict(entries))
+        e.pageSize = 9
+        e.initialStreamSize = 36
+        typeKeys(e, "ni")
+        XCTAssertEqual(e.candidates.count, 9, "当前页切片仍按 pageSize")
+        let prefetched = e.prefetchedCandidates()
+        XCTAssertEqual(prefetched.items.count, 36)
+        XCTAssertTrue(prefetched.hasMore)
+    }
 }

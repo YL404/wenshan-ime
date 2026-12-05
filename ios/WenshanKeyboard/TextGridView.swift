@@ -19,6 +19,9 @@ final class TextGridView: UIView {
     var onSelect: ((Int) -> Void)?
     /// 第 i 格的长按菜单，返回 nil 表示没有。
     var menuProvider: ((Int) -> UIMenu?)?
+    /// 可选的快速宽度提供器（仅在 adaptsWidthToContent 为 true 时使用），
+    /// 避免 layout prepare 阶段为测量宽度而构造完整 Style / 字符串。
+    var widthProvider: ((Int, String) -> CGFloat)?
     /// 第 i 格的样式，默认 17 号字。
     var style: (Int, String) -> Style = { index, _ in
         Style(font: .systemFont(ofSize: 17), inset: 6, accessibilityIdentifier: "grid_\(index)")
@@ -32,7 +35,7 @@ final class TextGridView: UIView {
     private let minColumns: Int
     private let adaptsWidthToContent: Bool
     private let layout = AdaptiveTextGridLayout()
-    private let collectionView: UICollectionView
+    private let collectionView: ResponsiveGridCollectionView
     private var items: [String] = []
     private var laidOutWidth: CGFloat = 0
 
@@ -45,7 +48,7 @@ final class TextGridView: UIView {
         layout.sectionInset = UIEdgeInsets(
             top: Self.padding, left: Self.padding, bottom: Self.padding, right: Self.padding)
         layout.adaptsToContent = adaptsWidthToContent
-        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView = ResponsiveGridCollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(frame: .zero)
 
         translatesAutoresizingMaskIntoConstraints = false
@@ -88,21 +91,22 @@ final class TextGridView: UIView {
         }
     }
 
-    /// 换一组内容并滚回顶部。
+    /// 换一组内容并滚回顶部。不额外强制 layoutIfNeeded，避免与面板显隐/约束变化叠加触发两次全量布局。
     func setItems(_ items: [String]) {
         self.items = items
+        collectionView.setContentOffset(.zero, animated: false)
         collectionView.reloadData()
-        layout.invalidateLayout()
-        collectionView.layoutIfNeeded()
-        if !items.isEmpty {
-            collectionView.setContentOffset(.zero, animated: false)
-        }
+    }
+
+    /// 边缘兜底命中：把面板外缘几像素留白的触摸直接转给网格滚动。
+    func edgeScrollTarget() -> UIView {
+        collectionView
     }
 
     /// 只改字号或样式时原地刷新布局，不重置滚动位置。
     func reloadStyles() {
-        collectionView.reloadData()
         layout.invalidateLayout()
+        collectionView.reloadData()
     }
 
     /// 供宿主在只改样式后重画当前内容，不重置滚动位置。
@@ -121,13 +125,18 @@ final class TextGridView: UIView {
             return CGSize(width: minWidth, height: Self.cellHeight)
         }
         let text = items[indexPath.item]
-        let itemStyle = style(indexPath.item, text)
-        let textWidth = (text as NSString).boundingRect(
-            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: Self.cellHeight),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: itemStyle.font],
-            context: nil).width
-        let desiredWidth = ceil(textWidth) + itemStyle.inset * 2 + 4
+        let desiredWidth: CGFloat
+        if let widthProvider {
+            desiredWidth = widthProvider(indexPath.item, text)
+        } else {
+            let itemStyle = style(indexPath.item, text)
+            let textWidth = (text as NSString).boundingRect(
+                with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: Self.cellHeight),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: itemStyle.font],
+                context: nil).width
+            desiredWidth = ceil(textWidth) + itemStyle.inset * 2 + 4
+        }
         let maxWidth = max(minWidth, collectionView.bounds.width - 2 * Self.padding)
         return CGSize(width: min(maxWidth, max(minWidth, desiredWidth)), height: Self.cellHeight)
     }
@@ -173,17 +182,28 @@ extension TextGridView: UICollectionViewDataSource, UICollectionViewDelegateFlow
     }
 }
 
-/// 按下时变淡的格子。候选条和网格的格子都继承它。
+private final class ResponsiveGridCollectionView: UICollectionView {
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        true
+    }
+}
+
+/// 按下时即时变淡的格子（0ms 响应按下，松手快速复位）。候选条和网格的格子都继承它。
 class PressableCell: UICollectionViewCell {
     override var isHighlighted: Bool {
         didSet {
             guard isHighlighted != oldValue else { return }
-            UIView.animate(
-                withDuration: 0.08,
-                delay: 0,
-                options: [.allowUserInteraction, .beginFromCurrentState]
-            ) {
-                self.contentView.alpha = self.isHighlighted ? 0.6 : 1
+            contentView.layer.removeAllAnimations()
+            if isHighlighted {
+                contentView.alpha = 0.55
+            } else {
+                UIView.animate(
+                    withDuration: 0.06,
+                    delay: 0,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.contentView.alpha = 1
+                }
             }
         }
     }
@@ -228,8 +248,9 @@ final class GridCell: PressableCell {
         label.text = text
         label.font = style.font
         label.textColor = style.isFirst ? KeyboardPalette.accent : .label
-        label.adjustsFontSizeToFitWidth = style.adjustsFontSizeToFitWidth
-        label.minimumScaleFactor = style.adjustsFontSizeToFitWidth ? 0.6 : 1
+        let shouldShrink = style.adjustsFontSizeToFitWidth && text.count >= 5
+        label.adjustsFontSizeToFitWidth = shouldShrink
+        label.minimumScaleFactor = shouldShrink ? 0.6 : 1
         if horizontalInset != style.inset {
             horizontalInset = style.inset
             setNeedsLayout()
@@ -242,16 +263,24 @@ final class GridCell: PressableCell {
     }
 }
 
-/// 展开候选网格用的自适应流式布局：按词宽决定格子宽度，普通行适度拉齐左右边缘。
+/// 展开候选网格用的自适应流式布局：按词宽决定格子宽度，普通行适度拉齐左右边缘，按行二分查询可见项。
 private final class AdaptiveTextGridLayout: UICollectionViewFlowLayout {
     var adaptsToContent = false
 
+    private struct RowSpan {
+        let minY: CGFloat
+        let maxY: CGFloat
+        let range: Range<Int>
+    }
+
     private var cachedAttributes: [UICollectionViewLayoutAttributes] = []
+    private var rowSpans: [RowSpan] = []
     private var cachedContentHeight: CGFloat = 0
 
     override func prepare() {
         super.prepare()
         cachedAttributes.removeAll(keepingCapacity: true)
+        rowSpans.removeAll(keepingCapacity: true)
         cachedContentHeight = 0
         guard adaptsToContent,
               let collectionView,
@@ -273,6 +302,7 @@ private final class AdaptiveTextGridLayout: UICollectionViewFlowLayout {
 
         func flushRow(justify: Bool) {
             guard !rowItems.isEmpty else { return }
+            let rowStart = cachedAttributes.count
             let rowHeight = rowItems.map(\.height).max() ?? 44
             let slack = max(0, availableWidth - rowUsedWidth)
             let shouldJustify = justify && rowItems.count >= 2 && slack <= availableWidth * 0.45
@@ -296,6 +326,7 @@ private final class AdaptiveTextGridLayout: UICollectionViewFlowLayout {
                 cachedAttributes.append(attrs)
                 x += width + minimumInteritemSpacing
             }
+            rowSpans.append(RowSpan(minY: y, maxY: y + rowHeight, range: rowStart..<cachedAttributes.count))
             y += rowHeight + minimumLineSpacing
             rowItems.removeAll(keepingCapacity: true)
             rowUsedWidth = 0
@@ -330,7 +361,25 @@ private final class AdaptiveTextGridLayout: UICollectionViewFlowLayout {
         guard adaptsToContent else {
             return super.layoutAttributesForElements(in: rect)
         }
-        return cachedAttributes.filter { $0.frame.intersects(rect) }
+        guard !rowSpans.isEmpty else { return [] }
+        // 按行二分找到第一行 maxY >= rect.minY 的行。
+        var lo = 0
+        var hi = rowSpans.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if rowSpans[mid].maxY < rect.minY {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var visible: [UICollectionViewLayoutAttributes] = []
+        var r = lo
+        while r < rowSpans.count && rowSpans[r].minY <= rect.maxY {
+            visible.append(contentsOf: cachedAttributes[rowSpans[r].range])
+            r += 1
+        }
+        return visible
     }
 
     override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {

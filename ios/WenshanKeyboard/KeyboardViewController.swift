@@ -44,7 +44,10 @@ final class KeyboardViewController: UIInputViewController {
         // 原生皮肤：键盘底板交给 UIInputView 的系统材质，不再画自己的背景。
         let inputView = KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
         inputView.allowsSelfSizing = false
+        inputView.toolbarBar = toolbarBar
         inputView.candidateBar = candidateBar
+        inputView.candidatePanel = candidatePanel
+        inputView.symbolPanel = symbolPanel
         inputView.keyGrid = keyGrid
         inputView.topBar = topBar
         inputView.rootView = root
@@ -100,6 +103,8 @@ final class KeyboardViewController: UIInputViewController {
         keyPreview.hide()
         lastChinesePunctTap = nil
         setOverlay(.none)
+        candidatePanelItems = []
+        candidatePanel.setCandidates([])
         candidateBar.setCandidates([])
         diagnostic.log("keyboard_hidden", memory: true)
     }
@@ -218,6 +223,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.toggleCandidatePanel()
         }
         candidateBar.onDismiss = { [weak self] in
+            self?.playSelectionFeedback()
             self?.setOverlay(.none)
             self?.dismissKeyboard()
         }
@@ -225,6 +231,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.manageCandidate(index, pin: pin)
         }
         toolbarBar.onDismiss = { [weak self] in
+            self?.playSelectionFeedback()
             self?.setOverlay(.none)
             self?.dismissKeyboard()
         }
@@ -235,6 +242,9 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.pick(self.model.selectGlobal(index))
         }
+        candidatePanel.onFilterChanged = { [weak self] in
+            self?.playSelectionFeedback()
+        }
         candidatePanel.menuProvider = { [weak self] index in
             self?.candidateMenu(for: index)
         }
@@ -244,7 +254,11 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.pick(self.model.insert(symbol))
         }
+        symbolPanel.onCategoryChanged = { [weak self] in
+            self?.playSelectionFeedback()
+        }
         symbolPanel.onClose = { [weak self] in
+            self?.playSelectionFeedback()
             self?.dismissOverlay(.symbols)
         }
 
@@ -333,7 +347,6 @@ final class KeyboardViewController: UIInputViewController {
         setOverlay(.none)
         layer = next
         configureKeyGrid()
-        view.setNeedsLayout()
         render()
     }
 
@@ -346,7 +359,6 @@ final class KeyboardViewController: UIInputViewController {
             keyGrid.cancelAllTouches()
         }
         if overlay == .candidates {
-            candidatePanel.setCandidates([])
             candidateBar.setExpanded(false)
         }
         overlay = next
@@ -368,7 +380,9 @@ final class KeyboardViewController: UIInputViewController {
         case .none:
             focus = candidateBar.isHidden ? toolbarBar : candidateBar
         }
-        UIAccessibility.post(notification: .screenChanged, argument: focus)
+        if UIAccessibility.isVoiceOverRunning {
+            UIAccessibility.post(notification: .screenChanged, argument: focus)
+        }
     }
 
     /// 只在指定面板开着时关掉它。
@@ -380,6 +394,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func toggleCandidatePanel() {
         if overlay == .candidates {
+            playSelectionFeedback()
             setOverlay(.none)
             return
         }
@@ -388,6 +403,7 @@ final class KeyboardViewController: UIInputViewController {
             dismissOverlay(.symbols)
             return
         }
+        playSelectionFeedback()
         candidatePanelItems = all
         candidatePanel.setCandidates(all)
         setOverlay(.candidates)
@@ -529,7 +545,7 @@ final class KeyboardViewController: UIInputViewController {
         let chinese = model.mode == .chinese
         let fullWidth = model.fullWidth
         let widthState = fullWidth ? "全角标点" : "半角标点"
-        keyGrid.updateDynamicStates(
+        keyGrid.updateDynamicStates(.init(
             shiftTitle: model.shift == .locked ? "⇪" : "⇧",
             shiftActive: model.shift.isActive,
             modeTitle: chinese ? "中" : "英",
@@ -543,7 +559,7 @@ final class KeyboardViewController: UIInputViewController {
             punctuationPreview: chinese ? (fullWidth ? "，" : ",") : ".",
             punctuationAccessibilityLabel: chinese ? "逗号，双击句号" : "句号，长按逗号",
             returnTitle: model.returnKeyTitle,
-            returnProminent: model.isReturnKeyProminent)
+            returnProminent: model.isReturnKeyProminent))
     }
 
     private func apply(_ outcome: KeyboardOutcome, renderNow: Bool = true) {
@@ -713,7 +729,10 @@ extension KeyboardViewController: KeyGridDelegate {
 /// 1. 遵循 `UIInputViewAudioFeedback` 开启系统原生按键音；
 /// 2. 把顶栏外缘和键区外缘的几像素留白触摸分别转给候选条和键区，消除边缘死区。
 private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
+    weak var toolbarBar: ToolbarBar?
     weak var candidateBar: CandidateBar?
+    weak var candidatePanel: CandidatePanel?
+    weak var symbolPanel: SymbolPanelView?
     weak var keyGrid: KeyGridView?
     weak var topBar: UIView?
     weak var rootView: UIView?
@@ -725,8 +744,22 @@ private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
            let target = candidateBar.hitTarget(for: convert(point, to: candidateBar), with: event) {
             return target
         }
+        if let toolbarBar,
+           let target = toolbarBar.hitTarget(for: convert(point, to: toolbarBar), with: event) {
+            return target
+        }
         let hit = super.hitTest(point, with: event)
         if hit == nil || hit === self || hit === rootView || hit === topBar {
+            if let candidatePanel,
+               !candidatePanel.isHidden,
+               let target = candidatePanel.hitTarget(for: convert(point, to: candidatePanel), with: event) {
+                return target
+            }
+            if let symbolPanel,
+               !symbolPanel.isHidden,
+               let target = symbolPanel.hitTarget(for: convert(point, to: symbolPanel), with: event) {
+                return target
+            }
             if let keyGrid,
                keyGrid.isUserInteractionEnabled,
                keyGrid.alpha > 0.01 {

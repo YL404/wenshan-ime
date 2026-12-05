@@ -57,6 +57,7 @@ final class WenshanBridge {
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
             let dict = try Dict(data: data)
             let eng = Engine(dict: dict)
+            eng.initialStreamSize = 36
             if let englishURL = Bundle.main.url(forResource: "english", withExtension: "bin"),
                let englishData = try? Data(contentsOf: englishURL, options: .mappedIfSafe),
                let english = try? EnglishDict(data: englishData)
@@ -106,11 +107,14 @@ final class WenshanBridge {
     }
 
     func type(_ key: String) -> BridgeOutcome {
-        call { $0.type(key.utf8.first ?? 0) }
+        // 组合中续打字母不会读取光标前上下文，跳过跨进程 documentContextBeforeInput XPC。
+        let needsContext = session?.buffer.isEmpty ?? true
+        return call(syncContext: needsContext) { $0.type(key.utf8.first ?? 0) }
     }
 
     func shiftLetter(_ key: String) -> BridgeOutcome {
-        call { $0.shiftLetter(key.utf8.first ?? 0) }
+        let needsContext = session?.buffer.isEmpty ?? true
+        return call(syncContext: needsContext) { $0.shiftLetter(key.utf8.first ?? 0) }
     }
 
     func space() -> BridgeOutcome {
@@ -235,11 +239,12 @@ final class WenshanBridge {
     private func snapshot(_ result: Result? = nil) -> BridgeOutcome {
         guard let session else { return Self.empty }
         let info = result ?? lastResult
+        let prefetched = session.prefetchedCandidates()
         return BridgeOutcome(
             text: info?.text ?? "",
             preedit: session.preedit,
-            candidates: session.candidates.map(\.text),
-            hasNextPage: session.hasNextPage,
+            candidates: prefetched.items.map(\.text),
+            hasNextPage: prefetched.hasMore,
             consumed: info?.consumed ?? false,
             isEnglish: session.currentMode == .english,
             fullWidth: session.isFullWidth,

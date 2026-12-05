@@ -153,6 +153,9 @@ public final class Engine {
     public var pageSize = maxCandidates {
         didSet { pageSize = min(max(1, pageSize), maxCandidates) }
     }
+    /// 首次检索时预拉的候选流下限（0 表示沿用默认的 2 * pageSize）。
+    /// iOS 候选条可设为 36，避免每次按键先算 18 条又立刻二次 rebuild。
+    public var initialStreamSize = 0
 
     /// 字母键在键区坐标里的矩形，按 a...z 索引。nil 表示没有几何数据
     /// （macOS 硬件键盘或测试），纠错退回不看落点。
@@ -577,7 +580,7 @@ public final class Engine {
             return
         }
         if dict == nil, english == nil, !(user?.hasEnglish ?? false) { return }
-        ensure(2 * pageSize)
+        ensure(max(2 * pageSize, initialStreamSize))
     }
 
     /// 保证 stream 至少有 n 个候选，或已经到底。limit 按指数增长，避免每翻
@@ -1073,6 +1076,15 @@ public final class Engine {
         let items = Array(stream[..<min(cap, stream.count)])
         let hasMore = cap < maxPages * pageSize && stream.count > cap
         return (items, hasMore)
+    }
+
+    /// 返回当前已算好的候选流前缀及是否还有更多，不触发额外重算。
+    public func prefetchedCandidates() -> (items: [Candidate], hasMore: Bool) {
+        if stream.isEmpty { return ([], false) }
+        let cap = maxPages * pageSize
+        let count = min(stream.count, cap)
+        let hasMore = count < cap && (stream.count > count || !exhausted)
+        return (Array(stream[..<count]), hasMore)
     }
 
     /// 选出流里的第 i 个候选，索引可以落在后续页。

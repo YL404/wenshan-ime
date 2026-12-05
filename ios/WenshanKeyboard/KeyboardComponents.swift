@@ -191,6 +191,15 @@ final class KeyPreviewView: UIView {
         shapeLayer.shadowOpacity = 0.20
         shapeLayer.shadowRadius = 4
         shapeLayer.shadowOffset = CGSize(width: 0, height: 2)
+        shapeLayer.actions = [
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "path": NSNull(),
+            "shadowPath": NSNull(),
+            "fillColor": NSNull(),
+            "shadowOpacity": NSNull(),
+            "hidden": NSNull(),
+        ]
         layer.addSublayer(shapeLayer)
 
         label.textAlignment = .center
@@ -257,18 +266,24 @@ final class KeyPreviewView: UIView {
         currentCornerRadius = cornerRadius
 
         let path = makeCalloutPath(head: localHead, stem: localKey, stemRadius: cornerRadius)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         shapeLayer.frame = bounds
         shapeLayer.path = path.cgPath
         shapeLayer.shadowPath = path.cgPath
         refreshAppearance()
+        CATransaction.commit()
 
         label.frame = localHead.insetBy(dx: 4, dy: 2)
         isHidden = false
     }
 
     func refreshAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         shapeLayer.fillColor = KeyboardPalette.key.resolvedColor(with: traitCollection).cgColor
         shapeLayer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.34 : 0.18
+        CATransaction.commit()
     }
 
     func hide() {
@@ -322,5 +337,72 @@ final class KeyPreviewView: UIView {
             controlPoint: CGPoint(x: head.minX, y: head.minY))
         path.close()
         return path
+    }
+}
+
+/// 候选词宽度快速测量器：纯常见汉字按等宽字符 O(1) 计算（仅测一次字宽），
+/// 英文/混排/生僻字走有界字典缓存，消除每次按键与展开候选时的重复 CoreText 测量开销。
+@MainActor
+final class TextWidthMeasurer {
+    private struct CacheKey: Hashable {
+        let text: String
+        let bold: Bool
+    }
+
+    private(set) var regularFont: UIFont
+    private(set) var boldFont: UIFont
+    private var regularCJKWidth: CGFloat = 0
+    private var boldCJKWidth: CGFloat = 0
+    private var cache: [CacheKey: CGFloat] = [:]
+
+    init(font: UIFont) {
+        self.regularFont = font
+        self.boldFont = .systemFont(ofSize: font.pointSize, weight: .semibold)
+        recomputeMetrics()
+    }
+
+    func updateFont(_ font: UIFont) {
+        guard font != regularFont else { return }
+        regularFont = font
+        boldFont = .systemFont(ofSize: font.pointSize, weight: .semibold)
+        recomputeMetrics()
+    }
+
+    func textWidth(for text: String, bold: Bool) -> CGFloat {
+        if let count = pureCommonCJKCount(text) {
+            let unit = bold ? boldCJKWidth : regularCJKWidth
+            return ceil(unit * CGFloat(count))
+        }
+        let key = CacheKey(text: text, bold: bold)
+        if let cached = cache[key] {
+            return cached
+        }
+        let targetFont = bold ? boldFont : regularFont
+        let measured = ceil((text as NSString).boundingRect(
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: 44),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: targetFont],
+            context: nil).width)
+        if cache.count >= 512 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = measured
+        return measured
+    }
+
+    private func recomputeMetrics() {
+        cache.removeAll(keepingCapacity: true)
+        regularCJKWidth = ("汉" as NSString).size(withAttributes: [.font: regularFont]).width
+        boldCJKWidth = ("汉" as NSString).size(withAttributes: [.font: boldFont]).width
+    }
+
+    private func pureCommonCJKCount(_ text: String) -> Int? {
+        var count = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            guard v >= 0x4E00 && v <= 0x9FFF else { return nil }
+            count += 1
+        }
+        return count > 0 ? count : nil
     }
 }

@@ -137,6 +137,11 @@ public final class Session {
         eng?.candidates(upTo: count) ?? ([], false)
     }
 
+    /// 取当前已预取的候选流前缀及是否还有更多，不触发二次重算。
+    public func prefetchedCandidates() -> (items: [Candidate], hasMore: Bool) {
+        eng?.prefetchedCandidates() ?? ([], false)
+    }
+
     /// 第 1 页和后续页的全部候选，供键盘展开显示。
     public var allCandidates: [Candidate] { eng?.allCandidates() ?? [] }
 

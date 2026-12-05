@@ -4,6 +4,7 @@ import UIKit
 final class SymbolPanelView: UIView {
     var onInsert: ((String) -> Void)?
     var onClose: (() -> Void)?
+    var onCategoryChanged: (() -> Void)?
 
     private struct Category {
         let title: String
@@ -60,6 +61,8 @@ final class SymbolPanelView: UIView {
     private static let symbolFont = UIFont.systemFont(ofSize: 20)
     private static let longSymbolFont = UIFont.systemFont(ofSize: 13)
     private var categoryButtons: [UIButton] = []
+    private var closeButton: UIButton!
+    private var selectedCategoryIndex = -1
     private var symbols: [String] = []
 
     override init(frame: CGRect) {
@@ -76,31 +79,35 @@ final class SymbolPanelView: UIView {
         header.translatesAutoresizingMaskIntoConstraints = false
 
         for (index, category) in Self.categories.enumerated() {
-            let button = UIButton(type: .system)
+            let button = UIButton(type: .custom)
             button.setTitle(category.title, for: .normal)
-            button.titleLabel?.font = .systemFont(ofSize: 13)
+            button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
             button.layer.cornerRadius = 8
             button.layer.cornerCurve = .continuous
             button.accessibilityIdentifier = "symbol_category_\(index)"
             button.addAction(UIAction { [weak self] _ in
-                self?.select(index)
-            }, for: .touchUpInside)
+                self?.select(index, notify: true)
+            }, for: .touchDown)
             categoryButtons.append(button)
             header.addArrangedSubview(button)
         }
 
-        let close = UIButton(type: .system)
+        let close = UIButton(type: .custom)
         close.setImage(
             UIImage(
                 systemName: "xmark",
                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)),
             for: .normal)
         close.tintColor = .label
+        close.backgroundColor = .clear
+        close.layer.cornerRadius = 8
+        close.layer.cornerCurve = .continuous
         close.accessibilityIdentifier = "symbol_panel_close"
         close.accessibilityLabel = "关闭符号面板"
         close.addAction(UIAction { [weak self] _ in
             self?.onClose?()
-        }, for: .touchUpInside)
+        }, for: .touchDown)
+        closeButton = close
         header.addArrangedSubview(close)
 
         grid.style = { index, text in
@@ -137,20 +144,43 @@ final class SymbolPanelView: UIView {
             grid.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
-        select(0)
+        select(0, notify: false)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func select(_ index: Int) {
-        guard Self.categories.indices.contains(index) else { return }
+    /// 面板外缘留白（左右/底部 6pt）的触摸转给分类栏或网格，消除边缘死区。
+    func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden else { return nil }
+        let expanded = CGRect(
+            x: -10, y: -2,
+            width: bounds.width + 20, height: bounds.height + 14)
+        guard expanded.contains(point) else { return nil }
+        if point.y <= header.frame.maxY + 2 {
+            for button in categoryButtons + [closeButton] {
+                guard let button else { continue }
+                let frameInSelf = header.convert(button.frame, to: self)
+                if frameInSelf.insetBy(dx: -3, dy: -4).contains(point) {
+                    return button
+                }
+            }
+        }
+        return grid.edgeScrollTarget()
+    }
+
+    private func select(_ index: Int, notify: Bool) {
+        guard Self.categories.indices.contains(index), index != selectedCategoryIndex else { return }
+        selectedCategoryIndex = index
+        if notify {
+            onCategoryChanged?()
+        }
         symbols = Self.categories[index].symbols
         for (buttonIndex, button) in categoryButtons.enumerated() {
             let active = buttonIndex == index
             button.backgroundColor = active ? KeyboardPalette.key : KeyboardPalette.gridCell
-            button.setTitleColor(.label, for: .normal)
+            button.setTitleColor(active ? KeyboardPalette.accent : .label, for: .normal)
         }
         grid.setItems(symbols)
     }

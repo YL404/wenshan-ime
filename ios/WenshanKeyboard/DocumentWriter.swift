@@ -17,6 +17,7 @@ final class DocumentWriter {
     private var pendingMarkedText: String?
     private var scheduledFlush: DispatchWorkItem?
     private var firstPendingUptime: TimeInterval?
+    private var lastFlushUptime: TimeInterval = 0
     private var lastXPCDuration: TimeInterval = 0
 
     private var recentEditDeadline: TimeInterval = 0
@@ -25,8 +26,8 @@ final class DocumentWriter {
 
     private static let baseCoalesceInterval: TimeInterval = 0.008
     private static let slowXPCThreshold: TimeInterval = 0.004
-    private static let slowCoalesceInterval: TimeInterval = 0.020
-    private static let maxBatchAge: TimeInterval = 0.032
+    private static let slowCoalesceInterval: TimeInterval = 0.016
+    private static let maxBatchAge: TimeInterval = 0.028
 
     init(proxy: @escaping () -> UITextDocumentProxy) {
         self.proxy = proxy
@@ -43,7 +44,7 @@ final class DocumentWriter {
     }
 
     /// 把预编辑串写成 marked text，光标停在末尾；空串时立即清掉。
-    /// 非空串按帧级窗口合并，消除快打连击时的跨进程 XPC 抖动。
+    /// 常规节奏首帧 0ms 立即下发；仅在极速连击窗口内合并，消除单键人为延迟同时防止宿主 XPC 反压。
     func setMarkedText(_ text: String) {
         guard !text.isEmpty else {
             clearMarkedText()
@@ -57,6 +58,17 @@ final class DocumentWriter {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
+        let interval = lastXPCDuration >= Self.slowXPCThreshold
+            ? Self.slowCoalesceInterval
+            : Self.baseCoalesceInterval
+
+        // 距离上次下发已超过合并窗口时直接 0ms 下发，不增加首键/常规打字延迟。
+        if scheduledFlush == nil, now - lastFlushUptime >= interval {
+            pendingMarkedText = text
+            flushPendingMarkedText()
+            return
+        }
+
         if firstPendingUptime == nil {
             firstPendingUptime = now
         }
@@ -68,10 +80,12 @@ final class DocumentWriter {
             return
         }
 
-        let interval = lastXPCDuration >= Self.slowXPCThreshold
-            ? Self.slowCoalesceInterval
-            : Self.baseCoalesceInterval
-        let delay = min(interval, max(0, Self.maxBatchAge - elapsed))
+        let remainingWindow = max(0, interval - (now - lastFlushUptime))
+        let delay = min(remainingWindow, max(0, Self.maxBatchAge - elapsed))
+        if delay <= 0.001 {
+            flushPendingMarkedText()
+            return
+        }
 
         scheduledFlush?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -97,13 +111,16 @@ final class DocumentWriter {
         }
         let start = ProcessInfo.processInfo.systemUptime
         write { $0.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0)) }
-        lastXPCDuration = ProcessInfo.processInfo.systemUptime - start
+        let end = ProcessInfo.processInfo.systemUptime
+        lastXPCDuration = end - start
+        lastFlushUptime = end
         hasMarkedText = true
         lastFlushedMarkedText = text
     }
 
     func clearMarkedText() {
         cancelPendingMarkedText()
+        lastFlushUptime = 0
         guard hasMarkedText else { return }
         write { $0.setMarkedText("", selectedRange: NSRange(location: 0, length: 0)) }
         hasMarkedText = false
@@ -113,6 +130,7 @@ final class DocumentWriter {
     /// 上屏：取消尚未发送的中间预编辑批次，清掉宿主已有 marked text，再插入文本。
     func insert(_ text: String) {
         cancelPendingMarkedText()
+        lastFlushUptime = 0
         write { proxy in
             if hasMarkedText {
                 proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
