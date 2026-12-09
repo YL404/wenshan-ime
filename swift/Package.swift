@@ -9,20 +9,23 @@ let package = Package(
     platforms: [.macOS("26.0"), .iOS("26.0")],
     products: [
         .library(name: "WenshanCore", targets: ["WenshanCore"]),
+        .library(name: "WenshanClipboard", targets: ["WenshanClipboard"]),
         .executable(name: "WenshanSwift", targets: ["WenshanSwift"]),
         .executable(name: "dictgen", targets: ["dictgen"]),
         .executable(name: "icon", targets: ["icon"]),
     ],
     targets: [
         .target(name: "WenshanCore"),
+        .target(name: "WenshanClipboard"),
         .executableTarget(
             name: "WenshanSwift",
-            dependencies: ["WenshanCore"],
+            dependencies: ["WenshanCore", "WenshanClipboard"],
             path: "Sources/WenshanSwift"
         ),
         .executableTarget(name: "dictgen", dependencies: ["WenshanCore"]),
         .executableTarget(name: "icon"),
         .testTarget(name: "WenshanCoreTests", dependencies: ["WenshanCore"]),
+        .testTarget(name: "WenshanClipboardTests", dependencies: ["WenshanClipboard"]),
         .testTarget(name: "DictgenTests", dependencies: ["dictgen", "WenshanCore"]),
     ]
 )
