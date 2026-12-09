@@ -45,4 +45,50 @@ final class InputController: IMKInputController {
         (1 << NSEvent.EventType.keyDown.rawValue)
             | (1 << NSEvent.EventType.flagsChanged.rawValue)
     }
+
+    /// 挂载到系统输入法菜单栏的菜单项，不额外占菜单栏图标位。
+    override func menu() -> NSMenu! {
+        let controller = UnsafeBox(value: self)
+        return MainActor.assumeIsolated {
+            let menu = NSMenu(title: "文山")
+            let openItem = NSMenuItem(
+                title: "剪贴板历史…",
+                action: #selector(openClipboardHistory(_:)),
+                keyEquivalent: ""
+            )
+            openItem.target = controller.value
+            menu.addItem(openItem)
+
+            let syncItem = NSMenuItem(
+                title: "立即同步剪贴板",
+                action: #selector(syncClipboardNow(_:)),
+                keyEquivalent: ""
+            )
+            syncItem.target = controller.value
+            menu.addItem(syncItem)
+
+            let statusText = MacClipboardService.shared.syncStatus.label
+            let count = MacClipboardService.shared.items.count
+            let statusItem = NSMenuItem(
+                title: "\(statusText)（\(count) 条）",
+                action: nil,
+                keyEquivalent: ""
+            )
+            statusItem.isEnabled = false
+            menu.addItem(statusItem)
+            return UnsafeBox(value: menu)
+        }.value
+    }
+
+    @objc func openClipboardHistory(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            ClipboardHistoryWindowController.shared.show()
+        }
+    }
+
+    @objc func syncClipboardNow(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            MacClipboardService.shared.syncNow()
+        }
+    }
 }

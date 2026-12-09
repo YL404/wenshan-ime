@@ -30,7 +30,7 @@ app.setActivationPolicy(.accessory)
 
 // 开发用：把候选条摆到屏幕中间，方便截图检查外观。
 if args.contains("--demo") {
-    AppState.shared.start()
+    AppState.shared.start(enableClipboard: false)
     AppState.shared.demo()
     DispatchQueue.main.asyncAfter(deadline: .now() + 8) { exit(0) }
     app.run()

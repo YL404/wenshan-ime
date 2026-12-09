@@ -9,6 +9,7 @@ enum Paths {
     static let userDict = appSupport.appendingPathComponent("userdict.tsv")
     static let phrases = appSupport.appendingPathComponent("phrases.tsv")
     static let debugFlag = appSupport.appendingPathComponent("debug")
+    static let clipboard = appSupport.appendingPathComponent("Clipboard", isDirectory: true)
 
     /// 词表优先取 app bundle 里的；`swift run` 时退回当前目录。
     static func dictURL() -> URL? {

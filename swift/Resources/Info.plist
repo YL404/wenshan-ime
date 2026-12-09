@@ -81,5 +81,7 @@
 	<string>WenshanInputController</string>
 	<key>InputMethodServerDelegateClass</key>
 	<string>WenshanInputController</string>
+	<key>WenshanCloudKitContainerID</key>
+	<string>$(WENSHAN_CLOUDKIT_CONTAINER_ID)</string>
 </dict>
 </plist>

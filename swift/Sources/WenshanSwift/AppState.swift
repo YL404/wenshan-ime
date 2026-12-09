@@ -71,7 +71,7 @@ final class AppState {
         }
     }
 
-    func start() {
+    func start(enableClipboard: Bool = true) {
         if let dictError {
             Log.shared.write("\(dictError)；按无词表运行")
         } else {
@@ -80,6 +80,9 @@ final class AppState {
         }
         if debugKeys { Log.shared.write("调试模式：打印每个按键") }
         Log.shared.write("用户数据目录 \(Paths.appSupport.path)")
+        if enableClipboard {
+            MacClipboardService.shared.start()
+        }
     }
 
     // MARK: - IMK 回调
