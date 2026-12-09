@@ -53,14 +53,15 @@ struct Canvas {
         pix[i + 3] = c.a
     }
 
-    /// 写成 PNG。CoreGraphics 按预乘 alpha 读位图，ImageIO 写盘时自己换成非预乘。
-    func writePNG(to path: String) throws {
+    /// 写成 PNG。opaque 为 true 时丢弃 alpha 通道（iOS AppIcon 不允许透明通道）。
+    func writePNG(to path: String, opaque: Bool = false) throws {
         let data = Data(pix) as CFData
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipLast : .premultipliedLast
         guard let provider = CGDataProvider(data: data),
               let image = CGImage(
                 width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                 bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
               let dest = CGImageDestinationCreateWithURL(
                 URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil)

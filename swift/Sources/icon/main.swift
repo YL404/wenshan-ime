@@ -121,9 +121,9 @@ func makeDirectory(_ path: String) {
     }
 }
 
-func write(_ img: Canvas, _ path: String) {
+func write(_ img: Canvas, _ path: String, opaque: Bool = false) {
     do {
-        try img.writePNG(to: path)
+        try img.writePNG(to: path, opaque: opaque)
     } catch {
         fail("\(error)")
     }
@@ -159,7 +159,7 @@ print("\(out): \(iconset.count) 个尺寸")
 print("\(menuOut): \(menuIcons.count) 个尺寸")
 if let path = options["-ios-out"], !path.isEmpty {
     makeDirectory((path as NSString).deletingLastPathComponent)
-    write(renderIOS(1024), path)
+    write(renderIOS(1024), path, opaque: true)
     print(path)
 }
 if let path = options["-preview"], !path.isEmpty {

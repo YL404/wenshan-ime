@@ -1,0 +1,10 @@
+// 开源默认签名与容器配置。
+// 需要正式签名、CloudKit 同步或 TestFlight 发布时，请复制 signing.example.env 为 signing.local.env（已 gitignore）；
+// 构建脚本会读取它并生成 build/Signing.local.xcconfig 覆盖以下默认值。
+DEVELOPMENT_TEAM =
+WENSHAN_IOS_BUNDLE_ID = im.wenshan.ios
+WENSHAN_APP_GROUP_ID = group.im.wenshan.ios
+WENSHAN_CLOUDKIT_CONTAINER_ID = iCloud.im.wenshan.ios
+WENSHAN_CLOUDKIT_ENVIRONMENT = Production
+
+#include? "build/Signing.local.xcconfig"

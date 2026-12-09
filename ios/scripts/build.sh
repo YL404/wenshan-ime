@@ -14,6 +14,10 @@ if [ ! -f english.bin ]; then
     exit 1
 fi
 
+. "$ROOT/scripts/load-signing-env.sh"
+load_wenshan_signing_env "$ROOT"
+write_wenshan_signing_xcconfig "$ROOT"
+
 mkdir -p ios/build
 cp dict.bin ios/build/dict.bin
 cp english.bin ios/build/english.bin
@@ -29,6 +33,7 @@ xcodebuild \
     -sdk iphonesimulator \
     -destination 'generic/platform=iOS Simulator' \
     -derivedDataPath build/DerivedData \
+    CODE_SIGN_IDENTITY="-" \
     build
 
 echo

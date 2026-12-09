@@ -9,11 +9,17 @@ packages:
   WenshanCore:
     path: ../swift
 
+configFiles:
+  Debug: ../Signing.xcconfig
+  Release: ../Signing.xcconfig
+
 settings:
   base:
     SWIFT_VERSION: "6.0"
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
 
 targets:
   WenshanHost:
@@ -26,10 +32,15 @@ targets:
       path: WenshanHost/Info.plist
       properties:
         CFBundleDisplayName: 文山
-        CFBundleShortVersionString: "0.1"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleIconName: AppIcon
+        ITSAppUsesNonExemptEncryption: false
+        WenshanAppGroupID: $(WENSHAN_APP_GROUP_ID)
+        WenshanCloudKitContainerID: $(WENSHAN_CLOUDKIT_CONTAINER_ID)
         UILaunchScreen: {}
+        UIBackgroundModes:
+          - remote-notification
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -41,8 +52,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: im.wenshan.ios
-        DEVELOPMENT_TEAM: BFA876AJ5V
+        PRODUCT_BUNDLE_IDENTIFIER: $(WENSHAN_IOS_BUNDLE_ID)
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -50,6 +60,8 @@ targets:
     dependencies:
       - target: WenshanKeyboard
         embed: true
+      - package: WenshanCore
+        product: WenshanClipboard
 
   WenshanUITests:
     type: bundle.ui-testing
@@ -60,7 +72,7 @@ targets:
       - target: WenshanHost
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: im.wenshan.ios.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: $(WENSHAN_IOS_BUNDLE_ID).uitests
         GENERATE_INFOPLIST_FILE: YES
         TEST_TARGET_NAME: WenshanHost
 
@@ -78,8 +90,10 @@ targets:
       path: WenshanKeyboard/Info.plist
       properties:
         CFBundleDisplayName: 文山
-        CFBundleShortVersionString: "0.1"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WenshanAppGroupID: $(WENSHAN_APP_GROUP_ID)
+        WenshanCloudKitContainerID: $(WENSHAN_CLOUDKIT_CONTAINER_ID)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -90,8 +104,7 @@ targets:
             RequestsOpenAccess: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: im.wenshan.ios.keyboard
-        DEVELOPMENT_TEAM: BFA876AJ5V
+        PRODUCT_BUNDLE_IDENTIFIER: $(WENSHAN_IOS_BUNDLE_ID).keyboard
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
@@ -100,6 +113,8 @@ targets:
     dependencies:
       - package: WenshanCore
         product: WenshanCore
+      - package: WenshanCore
+        product: WenshanClipboard
 
 schemes:
   WenshanHost:
@@ -109,6 +124,8 @@ schemes:
         WenshanUITests: [test]
     run:
       config: Debug
+    archive:
+      config: Release
     test:
       config: Debug
       targets:

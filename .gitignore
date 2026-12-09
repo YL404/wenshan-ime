@@ -9,6 +9,10 @@ ios/Wenshan.xcodeproj/
 ios/WenshanHost/Info.plist
 ios/WenshanKeyboard/Info.plist
 
+# macOS Xcode 生成物
+macos/build/
+macos/*.xcodeproj/
+
 # 本地 agent 配置，保留项目 skills
 .agents/*
 !.agents/skills/
@@ -16,3 +20,14 @@ ios/WenshanKeyboard/Info.plist
 # Swift Package 构建产物
 swift/.build/
 swift/.swiftpm/
+
+# 本地签名配置与发布敏感产物
+signing.local.env
+*.local.env
+*.local.xcconfig
+*.p8
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.ipa
+*.xcarchive
