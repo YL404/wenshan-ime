@@ -1,8 +1,12 @@
 import UIKit
 import os
+import WenshanClipboard
 import WenshanCore
 
-private let keyboardLog = Logger(subsystem: "im.wenshan.ios.keyboard", category: "lifecycle")
+private let keyboardLog = Logger(
+    subsystem: Bundle.main.bundleIdentifier ?? "im.wenshan.ios.keyboard",
+    category: "lifecycle"
+)
 
 /// 键盘扩展入口：生命周期、布局、渲染和按键动作分发。输入语义在 KeyboardModel，
 /// 键区触摸和几何在 KeyGridView，往宿主正文写东西在 DocumentWriter。
@@ -12,6 +16,7 @@ final class KeyboardViewController: UIInputViewController {
         case none
         case candidates
         case symbols
+        case clipboard
     }
 
     private let model = KeyboardModel()
@@ -20,6 +25,11 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateBar = CandidateBar()
     private let candidatePanel = CandidatePanel()
     private let symbolPanel = SymbolPanelView()
+    private let clipboardPanel = ClipboardPanelView()
+    private let clipboardService = IOSClipboardService(role: "ios-keyboard")
+    private var clipboardAppearTask: Task<Void, Never>?
+    private var toolbarNotice: String?
+    private var toolbarNoticeTask: Task<Void, Never>?
     private let topBar = UIView()
     private let keyGrid = KeyGridView()
     private let root = UIStackView()
@@ -48,6 +58,7 @@ final class KeyboardViewController: UIInputViewController {
         inputView.candidateBar = candidateBar
         inputView.candidatePanel = candidatePanel
         inputView.symbolPanel = symbolPanel
+        inputView.clipboardPanel = clipboardPanel
         inputView.keyGrid = keyGrid
         inputView.topBar = topBar
         inputView.rootView = root
@@ -62,6 +73,10 @@ final class KeyboardViewController: UIInputViewController {
         model.contextAfter = { [weak self] in self?.writer.contextAfter ?? "" }
         buildUI()
         loadEngine()
+        clipboardService.onSnapshotChanged = { [weak self] in
+            self?.refreshClipboardPanel()
+        }
+        clipboardService.start(allowed: hasFullAccess)
         registerForTraitChanges([
             UITraitUserInterfaceStyle.self,
             UITraitPreferredContentSizeCategory.self,
@@ -93,9 +108,25 @@ final class KeyboardViewController: UIInputViewController {
         diagnostic.log("focus_in", memory: true)
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 等键盘弹出动画与首帧布局稳定后再异步刷新/采集剪贴板，避免阻塞唤起首帧。
+        clipboardAppearTask?.cancel()
+        clipboardAppearTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.clipboardService.refreshOnAppear(syncRemote: self.hasFullAccess)
+            if self.hasFullAccess && KeyboardSettings.autoCaptureSystemPasteboard {
+                _ = await self.clipboardService.captureSystemPasteboardIfChanged(force: false)
+            }
+        }
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         keyboardLog.info("viewWillDisappear")
         super.viewWillDisappear(animated)
+        clipboardAppearTask?.cancel()
+        clipboardAppearTask = nil
         keyGrid.cancelAllTouches()
         model.flush()
         model.reset()
@@ -106,6 +137,7 @@ final class KeyboardViewController: UIInputViewController {
         candidatePanelItems = []
         candidatePanel.setCandidates([])
         candidateBar.setCandidates([])
+        clipboardService.clearThumbnailCache()
         diagnostic.log("keyboard_hidden", memory: true)
     }
 
@@ -230,6 +262,9 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.onManage = { [weak self] index, pin in
             self?.manageCandidate(index, pin: pin)
         }
+        toolbarBar.onClipboard = { [weak self] in
+            self?.toggleClipboardPanel()
+        }
         toolbarBar.onDismiss = { [weak self] in
             self?.playSelectionFeedback()
             self?.setOverlay(.none)
@@ -262,6 +297,72 @@ final class KeyboardViewController: UIInputViewController {
             self?.dismissOverlay(.symbols)
         }
 
+        clipboardPanel.isHidden = true
+        clipboardPanel.onSelectText = { [weak self] text in
+            guard let self else { return }
+            self.playSelectionFeedback()
+            self.setOverlay(.none)
+            self.writer.insert(text)
+            self.writer.recordOwnEdit(beforeSuffix: text, afterPrefix: "")
+            self.render()
+        }
+        clipboardPanel.onSelectImage = { [weak self] item in
+            self?.handleClipboardImageCopy(item)
+        }
+        clipboardPanel.onCopyOnly = { [weak self] item in
+            self?.handleClipboardCopyOnly(item)
+        }
+        clipboardPanel.onTogglePin = { [weak self] item in
+            self?.playSelectionFeedback()
+            self?.clipboardService.togglePin(item)
+        }
+        clipboardPanel.onDelete = { [weak self] item in
+            self?.playSelectionFeedback()
+            self?.clipboardService.delete(item)
+        }
+        clipboardPanel.onImportCurrent = { [weak self] in
+            guard let self else { return }
+            self.playSelectionFeedback()
+            Task { [weak self] in
+                guard let self else { return }
+                let result = await self.clipboardService.captureSystemPasteboardIfChanged(force: true)
+                switch result {
+                case .imported:
+                    self.showToolbarNotice("已存入并同步")
+                case .unchanged:
+                    self.showToolbarNotice("已在列表中")
+                case .empty:
+                    self.showToolbarNotice("剪贴板无可导入内容")
+                }
+            }
+        }
+        clipboardPanel.onRefresh = { [weak self] in
+            guard let self else { return }
+            self.playSelectionFeedback()
+            Task { [weak self] in
+                guard let self else { return }
+                if self.hasFullAccess && KeyboardSettings.autoCaptureSystemPasteboard {
+                    _ = await self.clipboardService.captureSystemPasteboardIfChanged(force: false)
+                }
+                await self.clipboardService.syncNow()
+            }
+        }
+        clipboardPanel.onClose = { [weak self] in
+            self?.playSelectionFeedback()
+            self?.dismissOverlay(.clipboard)
+        }
+        clipboardPanel.thumbnailProvider = { [weak self] id, completion in
+            guard let self else { return nil }
+            if let cached = self.clipboardService.cachedThumbnail(for: id) {
+                return cached
+            }
+            Task { [weak self] in
+                let img = await self?.clipboardService.loadThumbnail(for: id)
+                completion(img)
+            }
+            return nil
+        }
+
         keyGrid.delegate = self
         keyGrid.calibratedCenterProvider = { [weak self] letter, rect in
             self?.model.calibratedCenter(for: letter, in: rect) ?? CGPoint(x: rect.midX, y: rect.midY)
@@ -278,6 +379,7 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(root)
         view.addSubview(candidatePanel)
         view.addSubview(symbolPanel)
+        view.addSubview(clipboardPanel)
         view.addSubview(keyPreview)
 
         NSLayoutConstraint.activate([
@@ -295,6 +397,11 @@ final class KeyboardViewController: UIInputViewController {
             symbolPanel.trailingAnchor.constraint(equalTo: keyGrid.trailingAnchor),
             symbolPanel.topAnchor.constraint(equalTo: keyGrid.topAnchor),
             symbolPanel.bottomAnchor.constraint(equalTo: keyGrid.bottomAnchor),
+
+            clipboardPanel.leadingAnchor.constraint(equalTo: keyGrid.leadingAnchor),
+            clipboardPanel.trailingAnchor.constraint(equalTo: keyGrid.trailingAnchor),
+            clipboardPanel.topAnchor.constraint(equalTo: keyGrid.topAnchor),
+            clipboardPanel.bottomAnchor.constraint(equalTo: keyGrid.bottomAnchor),
         ])
 
         configureKeyGrid()
@@ -364,6 +471,9 @@ final class KeyboardViewController: UIInputViewController {
         overlay = next
         candidatePanel.isHidden = next != .candidates
         symbolPanel.isHidden = next != .symbols
+        clipboardPanel.isHidden = next != .clipboard
+        let accent = KeyboardSettings.accentColor(traits: traitCollection)
+        toolbarBar.setClipboardActive(next == .clipboard, accentColor: accent)
         // 面板不画底板时，把键帽一起隐掉，只留 UIInputView 的系统键盘材质。
         // 键区仍占着布局，收起面板后原位恢复。
         keyGrid.alpha = next == .none ? 1 : 0
@@ -377,12 +487,17 @@ final class KeyboardViewController: UIInputViewController {
         case .symbols:
             keyPreview.hide()
             focus = symbolPanel
+        case .clipboard:
+            keyPreview.hide()
+            refreshClipboardPanel()
+            focus = clipboardPanel
         case .none:
             focus = candidateBar.isHidden ? toolbarBar : candidateBar
         }
         if UIAccessibility.isVoiceOverRunning {
             UIAccessibility.post(notification: .screenChanged, argument: focus)
         }
+        updateTopBar()
     }
 
     /// 只在指定面板开着时关掉它。
@@ -407,6 +522,67 @@ final class KeyboardViewController: UIInputViewController {
         candidatePanelItems = all
         candidatePanel.setCandidates(all)
         setOverlay(.candidates)
+    }
+
+    private func toggleClipboardPanel() {
+        playSelectionFeedback()
+        if overlay == .clipboard {
+            setOverlay(.none)
+            return
+        }
+        clipboardService.refreshOnAppear(syncRemote: hasFullAccess)
+        if hasFullAccess && KeyboardSettings.autoCaptureSystemPasteboard {
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.clipboardService.captureSystemPasteboardIfChanged(force: false)
+            }
+        }
+        setOverlay(.clipboard)
+    }
+
+    private func refreshClipboardPanel() {
+        guard overlay == .clipboard else { return }
+        let accent = KeyboardSettings.accentColor(traits: traitCollection)
+        clipboardPanel.update(
+            items: clipboardService.items,
+            isSyncing: clipboardService.syncStatus == .syncing,
+            loadingImageID: clipboardService.loadingImageID,
+            accent: accent
+        )
+        updateTopBar()
+    }
+
+    private func handleClipboardImageCopy(_ item: ClipboardItem) {
+        playSelectionFeedback()
+        showToolbarNotice("正在获取图片…")
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.clipboardService.copyToSystemPasteboard(item)
+            self.refreshClipboardPanel()
+            self.showToolbarNotice(ok ? "已复制图片，点击输入框粘贴" : "图片加载失败")
+        }
+    }
+
+    private func handleClipboardCopyOnly(_ item: ClipboardItem) {
+        playSelectionFeedback()
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.clipboardService.copyToSystemPasteboard(item)
+            self.refreshClipboardPanel()
+            self.showToolbarNotice(ok ? "已复制到剪贴板" : "复制失败")
+        }
+    }
+
+    private func showToolbarNotice(_ message: String) {
+        toolbarNotice = message
+        updateTopBar()
+        toolbarNoticeTask?.cancel()
+        toolbarNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled, let self else { return }
+            self.toolbarNotice = nil
+            self.updateTopBar()
+        }
     }
 
     /// 候选长按菜单：取首/尾字，以及置顶或删除词条。
@@ -529,7 +705,21 @@ final class KeyboardViewController: UIInputViewController {
         case .failed(let reason):
             toolbarBar.setStatus("词表加载失败", isError: true, hint: reason)
         case .ready:
-            if model.mode == .chinese {
+            if let notice = toolbarNotice {
+                toolbarBar.setStatus(notice, isHighlight: true)
+            } else if overlay == .clipboard {
+                switch clipboardService.syncStatus {
+                case .syncing:
+                    toolbarBar.setStatus("剪贴板 · 同步中…")
+                case .error(let msg):
+                    toolbarBar.setStatus("同步异常", isError: true, hint: msg)
+                case .unavailable(let reason):
+                    toolbarBar.setStatus(reason)
+                case .idle, .synced:
+                    let count = clipboardService.items.count
+                    toolbarBar.setStatus(count > 0 ? "剪贴板 · \(count) 条" : "剪贴板")
+                }
+            } else if model.mode == .chinese {
                 toolbarBar.setStatus(model.fullWidth ? "中文 · 全角" : "中文 · 半角")
             } else {
                 toolbarBar.setStatus("English")
@@ -733,6 +923,7 @@ private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
     weak var candidateBar: CandidateBar?
     weak var candidatePanel: CandidatePanel?
     weak var symbolPanel: SymbolPanelView?
+    weak var clipboardPanel: ClipboardPanelView?
     weak var keyGrid: KeyGridView?
     weak var topBar: UIView?
     weak var rootView: UIView?
@@ -758,6 +949,11 @@ private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
             if let symbolPanel,
                !symbolPanel.isHidden,
                let target = symbolPanel.hitTarget(for: convert(point, to: symbolPanel), with: event) {
+                return target
+            }
+            if let clipboardPanel,
+               !clipboardPanel.isHidden,
+               let target = clipboardPanel.hitTarget(for: convert(point, to: clipboardPanel), with: event) {
                 return target
             }
             if let keyGrid,

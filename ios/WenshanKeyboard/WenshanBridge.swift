@@ -2,7 +2,10 @@ import Foundation
 import WenshanCore
 import os
 
-private let bridgeLog = Logger(subsystem: "im.wenshan.ios.keyboard", category: "bridge")
+private let bridgeLog = Logger(
+    subsystem: Bundle.main.bundleIdentifier ?? "im.wenshan.ios.keyboard",
+    category: "bridge"
+)
 
 /// 规则层一次动作的结果。Swift 侧只认这个结构，不直接碰引擎类型。
 struct BridgeOutcome: Equatable {

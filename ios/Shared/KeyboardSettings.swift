@@ -71,6 +71,18 @@ enum KeyboardSettings {
         set { defaults.set(newValue, forKey: "diagnosticLog") }
     }
 
+    /// 打开键盘或回到宿主 App 时自动读取本机剪贴板变更（默认开启；仅在系统剪贴板 changeCount 变化时读取）。
+    static var autoCaptureSystemPasteboard: Bool {
+        get { defaults.object(forKey: "autoCaptureSystemPasteboard") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "autoCaptureSystemPasteboard") }
+    }
+
+    /// 跨宿主与键盘共享的最近一次已处理 UIPasteboard.general.changeCount，避免重复触发系统粘贴提示。
+    static var lastCapturedPasteboardChangeCount: Int {
+        get { defaults.object(forKey: "lastCapturedPasteboardChangeCount") as? Int ?? -1 }
+        set { defaults.set(newValue, forKey: "lastCapturedPasteboardChangeCount") }
+    }
+
     /// 强调色名对应的动态色，以及可选的自定义 RGB（custom 时读这里）。
     /// 浅色键盘底板是浅灰，系统色偏亮，统一给一档加深的高对比版本。
     static func accentColor(traits: UITraitCollection) -> UIColor {

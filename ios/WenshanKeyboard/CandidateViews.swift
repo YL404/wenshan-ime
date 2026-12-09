@@ -2,13 +2,21 @@ import UIKit
 
 /// 顶栏即时按钮：静默态透明融入系统顶栏，0ms 响应按压底色，可选按下即触发（展开/收起面板）。
 private final class InstantToolbarButton: UIButton {
+    var restingBackgroundColor: UIColor = .clear {
+        didSet {
+            if !isHighlighted {
+                backgroundColor = restingBackgroundColor
+            }
+        }
+    }
+
     init(image: UIImage?, fireOnTouchDown: Bool, action: @escaping () -> Void) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setImage(image, for: .normal)
         tintColor = .label
         backgroundColor = .clear
-        layer.cornerRadius = 8
+        layer.cornerRadius = 9
         layer.cornerCurve = .continuous
         let event: UIControl.Event = fireOnTouchDown ? .touchDown : .touchUpInside
         addAction(UIAction { _ in action() }, for: event)
@@ -21,7 +29,7 @@ private final class InstantToolbarButton: UIButton {
     override var isHighlighted: Bool {
         didSet {
             guard isHighlighted != oldValue else { return }
-            backgroundColor = isHighlighted ? KeyboardPalette.topBarPressed : .clear
+            backgroundColor = isHighlighted ? KeyboardPalette.topBarPressed : restingBackgroundColor
         }
     }
 
@@ -37,13 +45,20 @@ private func toolbarIcon(_ name: String, pointSize: CGFloat = 16) -> UIImage? {
         withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium))
 }
 
-/// 空闲时占住顶栏：左侧品牌和状态，右侧收起。
+/// 空闲时占住顶栏：左侧品牌和状态，右侧剪贴板和收起。
 /// 输入开始后同一块位置换成 CandidateBar，高度不变，按键不跳。
 final class ToolbarBar: UIView {
+    var onClipboard: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private let brandLabel = UILabel()
     private let statusLabel = UILabel()
+    private lazy var clipboardButton = InstantToolbarButton(
+        image: toolbarIcon("doc.on.clipboard", pointSize: 15),
+        fireOnTouchDown: true
+    ) { [weak self] in
+        self?.onClipboard?()
+    }
     private lazy var dismissButton = InstantToolbarButton(
         image: toolbarIcon("chevron.down"),
         fireOnTouchDown: false
@@ -72,11 +87,15 @@ final class ToolbarBar: UIView {
         statusLabel.accessibilityIdentifier = "toolbar_status"
         statusLabel.isHidden = true
 
+        clipboardButton.accessibilityIdentifier = "toolbar_clipboard"
+        clipboardButton.accessibilityLabel = "剪贴板历史"
+
         dismissButton.accessibilityIdentifier = "toolbar_dismiss"
         dismissButton.accessibilityLabel = "收起键盘"
 
         addSubview(brandLabel)
         addSubview(statusLabel)
+        addSubview(clipboardButton)
         addSubview(dismissButton)
 
         NSLayoutConstraint.activate([
@@ -88,8 +107,13 @@ final class ToolbarBar: UIView {
             dismissButton.widthAnchor.constraint(equalToConstant: 44),
             dismissButton.heightAnchor.constraint(equalToConstant: 36),
 
+            clipboardButton.trailingAnchor.constraint(equalTo: dismissButton.leadingAnchor, constant: -2),
+            clipboardButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            clipboardButton.widthAnchor.constraint(equalToConstant: 40),
+            clipboardButton.heightAnchor.constraint(equalToConstant: 36),
+
             statusLabel.leadingAnchor.constraint(equalTo: brandLabel.trailingAnchor, constant: 10),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: dismissButton.leadingAnchor, constant: -8),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: clipboardButton.leadingAnchor, constant: -8),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -98,14 +122,26 @@ final class ToolbarBar: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func setStatus(_ text: String?, isError: Bool = false, hint: String? = nil) {
+    func setStatus(_ text: String?, isError: Bool = false, isHighlight: Bool = false, hint: String? = nil) {
         statusLabel.text = text
-        statusLabel.textColor = isError ? .systemRed : .secondaryLabel
+        if isError {
+            statusLabel.textColor = .systemRed
+        } else if isHighlight {
+            statusLabel.textColor = KeyboardPalette.accent
+        } else {
+            statusLabel.textColor = .secondaryLabel
+        }
         statusLabel.accessibilityHint = hint
         statusLabel.isHidden = text == nil
     }
 
-    /// 顶栏外缘优先命中右侧收起按钮，避免空闲态边缘死区。
+    func setClipboardActive(_ active: Bool, accentColor: UIColor) {
+        clipboardButton.tintColor = active ? accentColor : .label
+        clipboardButton.restingBackgroundColor = active ? accentColor.withAlphaComponent(0.15) : .clear
+        clipboardButton.setIcon(toolbarIcon(active ? "doc.on.clipboard.fill" : "doc.on.clipboard", pointSize: 15))
+    }
+
+    /// 顶栏外缘优先命中右侧功能按钮，避免空闲态边缘死区。
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
         guard point.x >= -10, point.x <= bounds.width + 10,
@@ -113,6 +149,9 @@ final class ToolbarBar: UIView {
         else { return nil }
         if dismissButton.frame.insetBy(dx: -4, dy: -6).contains(point) {
             return dismissButton
+        }
+        if clipboardButton.frame.insetBy(dx: -4, dy: -6).contains(point) {
+            return clipboardButton
         }
         return nil
     }

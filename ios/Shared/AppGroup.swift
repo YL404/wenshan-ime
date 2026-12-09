@@ -1,9 +1,21 @@
 import Foundation
+import WenshanClipboard
 
 /// 主 App 和键盘扩展共享的容器，放用户数据。词表留在扩展 Bundle 里。
 /// 没有 App Group 时返回 nil，调用方按自己的 Documents 回退。
 enum AppGroup {
-    static let identifier = "group.im.wenshan.ios"
+    static let identifier: String = {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "WenshanAppGroupID") as? String,
+           !raw.isEmpty, !raw.contains("$(")
+        {
+            return raw
+        }
+        return "group.im.wenshan.ios"
+    }()
+
+    static var cloudKitContainerIdentifier: String {
+        ClipboardDefaults.cloudKitContainerIdentifier
+    }
 
     static var containerURL: URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
@@ -32,5 +44,11 @@ enum AppGroup {
         let fallback = documents.appendingPathComponent("Wenshan", isDirectory: true)
         try? fm.createDirectory(at: fallback, withIntermediateDirectories: true)
         return fallback
+    }
+
+    static func clipboardDirectory() -> URL {
+        let dir = keyboardDataDirectory().appendingPathComponent("Clipboard", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 }
