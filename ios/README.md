@@ -63,29 +63,40 @@ Z 行 Shift/删除比字母键宽，A 行左右各缩进半个键，上排 `q`�
 ## 数据流
 
 ```
-App Group: group.im.wenshan.ios
+App Group: group.<IOS_BUNDLE_ID>（默认 group.im.wenshan.ios）
+CloudKit:  iCloud.<IOS_BUNDLE_ID>（默认 iCloud.im.wenshan.ios）
   └─ Data/
        ├─ freq.tsv
        ├─ userdict.tsv
        ├─ phrases.tsv
        ├─ touch_calibration.json（26 键盲打热区偏移，本地 EMA）
        ├─ diagnostic.log（可选，只记事件名和内存读数）
+       ├─ Clipboard/（跨端剪贴板索引、缩略图与按需原图缓存）
        └─ Library/Preferences/*.plist（键盘偏好，UserDefaults suite）
 WenshanKeyboard
   ├─ 直接 mmap 扩展 Bundle 里的 dict.bin 和 english.bin，随 App 一起更新，不整块复制
   └─ 用户数据写共享目录；没有完全访问时退回扩展 Documents
 ```
 
-开 `RequestsOpenAccess` 只用于写共享目录和主 App 统计；不联网、不上传。关闭完全访问时，
-基础输入仍可用，学习记录只存在键盘自己的沙箱里。
+所有包名、App Group 与 CloudKit 容器均在运行时从 `Info.plist` 读取（由根目录 `Signing.xcconfig` 注入），
+无需改源码即可通过 `signing.local.env` 切换到自己的开发者标识。
+
+开 `RequestsOpenAccess` 用于读写共享目录以及经个人 iCloud 私有库双向同步跨端剪贴板；词频和自造词仅保存在本机。关闭完全访问时，
+基础输入仍可用，学习记录与本地剪贴板只存在键盘自己的沙箱里。
 
 ## 构建
 
-依赖 Xcode 27、XcodeGen。图标由 `swift/Sources/icon` 生成，只影响构建，不进 App：
+依赖 Xcode、XcodeGen。图标由 `swift/Sources/icon` 生成，只影响构建，不进 App：
 
 ```sh
 brew install xcodegen
-sh ios/scripts/build.sh
+sh ios/scripts/build.sh                     # 模拟器调试包（无需开发者账号，默认包名 im.wenshan.ios）
+
+# 真机安装或 TestFlight 上传前，先配置自己的签名信息（signing.local.env 已被 gitignore）：
+cp signing.example.env signing.local.env
+sh ios/scripts/install.sh                   # 真机直装
+sh ios/scripts/testflight.sh --archive-only # 本地验证 Release 归档
+sh ios/scripts/testflight.sh --upload       # 归档、上传 TestFlight 并自动等待分发
 ```
 
 脚本会：
@@ -159,7 +170,7 @@ function run([udid, developerDir]) {
   50 MB 以内（fcitx5-ios 记录的键盘扩展 jetsam 硬上限是 77 MB）。
 - iPad/横屏高度和字号是按档位估算，未做截图校准。
 - 还没有硬件键盘映射；触感需要完全访问。
-- 用户数据只在本地；没有 iCloud/WebDAV 同步。`phrases.tsv` 目前需要手动放到
+- 词频、自造词与短语目前只在本地，未接同步；跨端剪贴板历史通过用户个人 CloudKit 私有库双向同步。`phrases.tsv` 目前需要手动放到
   App Group 的 `Data/` 下，宿主还没有短语编辑器。
 - 没有 App Group 的免费签名会退回扩展自己的 Documents，主 App 看不到学习记录。
 - 中文词表约 17 MB、英文词表约 0.7 MB，打包在扩展 Bundle 里；App 体积和扩展内存是两回事。

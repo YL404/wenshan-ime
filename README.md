@@ -26,6 +26,7 @@ macOS 上的双拼输入法，另有 iOS 键盘扩展。键位为自然码。两
 - **常用短语**：`phrases.tsv` 里按「编码<TAB>文本」放邮箱、地址，输入编码直接置顶。
 - **中文标点**：默认全角、引号成对交替，`/` 或 `\` 打顿号，数字后的句号保持半角，
   Shift+空格 切换全半角。
+- **跨端剪贴板历史**：支持文本与图片历史（自动跳过密码管理器与敏感剪贴板类型），macOS 从输入法菜单栏进入、iOS 从键盘二级面板与宿主 App 管理；配置自己的 Apple 开发者签名后通过个人 iCloud 私有库双向同步。
 
 ## 安装
 
@@ -37,12 +38,15 @@ sh swift/scripts/install.sh
 固定的 bundle id、输入源和 `~/Library/Application Support/Wenshan` 下的词频/短语，
 覆盖安装不用重新添加输入源。
 
-签名默认用 ad-hoc。用本机开发者证书可以让系统把每次构建当成同一个应用，「允许启用」
-的授权不会每次重置：
+默认走 ad-hoc 构建，无需 Apple 开发者账号即可直接安装使用（本地剪贴板历史可用，不含 CloudKit 跨端同步）。如果用本机开发者证书且要启用 iCloud 跨端剪贴板或打包 iOS 真机 / TestFlight，复制模板填写自己的 Team ID 和包名即可：
 
 ```sh
-CODESIGN_IDENTITY="Apple Development: 你的名字 (XXXXXXXXXX)" sh swift/scripts/install.sh
+cp signing.example.env signing.local.env
+# 填入 DEVELOPMENT_TEAM、IOS_BUNDLE_ID 等（signing.local.env 已被 gitignore）
+sh swift/scripts/install.sh
 ```
+
+只替换本机 ad-hoc 证书签名、不走 Xcode 工程时，也可以继续传 `ADHOC=1 CODESIGN_IDENTITY="..."`。
 
 首次安装需要在 **系统设置 → 键盘 → 输入源 → + → 中文（简体）→ 文山** 添加并点
 「允许」。已经添加过的机器直接覆盖安装，输入源不变，Control-空格 切换。
@@ -55,13 +59,12 @@ pkill -f "Input Methods/Wenshan.app"; rm -rf ~/Library/Input\ Methods/Wenshan.ap
 
 ## iOS
 
-`ios/` 下是 Swift 6 键盘扩展，直接复用 `swift/Sources/WenshanCore` 的规则层。
+`ios/` 下是 Swift 6 键盘扩展与宿主 App（最低 iOS 26.0），直接复用 `swift/Sources/WenshanCore` 的规则层与 `swift/Sources/WenshanClipboard` 的剪贴板同步模块。
 键盘底板用系统 `UIInputView` 的原生材质，候选字号跟随 Dynamic Type，强调色可在宿主
 App 里选；预编辑作为 marked text 写进输入框，候选条只显示词块与展开键。已接通
-中英切换、Shift、符号页、按键预览、删除长按按音节退、空格拖光标、触点纠错、
-成对标点与智能标点、候选长按置顶/删除、每页候选数和诊断日志，以及用户词频/
-自造词/短语加载；仍在模拟器验证阶段，真机内存和发布化未完成。构建、无头模拟器
-验证和已知限制见
+中英切换、Shift、符号页、剪贴板历史二级页、按键预览、删除长按按音节退、空格拖光标、触点纠错、
+成对标点与智能标点、候选长按置顶/删除、每页候选数和诊断日志，以及用户词频/自造词/短语加载；
+支持模拟器构建、真机直装和 TestFlight 归档上传。构建、签名配置、无头模拟器验证和已知限制见
 [ios/README.md](ios/README.md)。
 
 ## 按键
@@ -102,11 +105,13 @@ App 里选；预编辑作为 marked text 写进输入框，候选条只显示词
 
 ```
 swift/Sources/WenshanCore      规则层：自然码、词表、组句、纠错、词频、输入规则（macOS 和 iOS 共用）
-swift/Sources/WenshanSwift     macOS 壳：IMK 注册、按键处理、候选窗、输入源
+swift/Sources/WenshanClipboard 跨端剪贴板核心：本地存储、图片压缩与 CloudKit 双向同步（macOS 和 iOS 共用）
+swift/Sources/WenshanSwift     macOS 壳：IMK 注册、按键处理、候选窗、菜单栏剪贴板历史
 swift/Sources/dictgen          Rime 词库 → dict.bin，英文词库 → english.bin
 swift/Sources/icon             App 图标、输入源图标、iOS AppIcon
+macos/                         macOS XcodeGen 工程（配置 signing.local.env 后启用正式签名与 CloudKit）
 ios/                           iOS 宿主 App 和键盘扩展
-scripts/                       下载词库、一键修复
+scripts/                       下载词库、签名配置加载、TestFlight 分发与一键修复
 ```
 
 词表流水线：`scripts/fetch-dict.sh` 下载万象拼音（`rime-wanxiang-data`）的核心简体词库
