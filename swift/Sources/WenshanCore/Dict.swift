@@ -75,12 +75,18 @@ public struct Candidate: Equatable, Sendable {
     var score: Int64
     /// 命中的完整编码（供按编码隔离的用户词频学习）。
     var code: String
+    /// 动态候选（日期/时间或展开后的动态短语模板）：选中时不写入词频、自造词或热区校准。
+    var isDynamic: Bool
 
-    init(_ text: String, _ codeLen: Int, _ score: Int64, code: String = "") {
+    init(
+        _ text: String, _ codeLen: Int, _ score: Int64,
+        code: String = "", isDynamic: Bool = false
+    ) {
         self.text = text
         self.codeLen = codeLen
         self.score = score
         self.code = code
+        self.isDynamic = isDynamic
     }
 }
 

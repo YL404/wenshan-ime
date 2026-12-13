@@ -156,6 +156,47 @@ final class RealDictTests: XCTestCase {
                     sAnti.candidates.first?.text, "antigravity",
                     "期望 \(typo) 容错首位 antigravity，实际: \(candidateTexts(sAnti.candidates))")
             }
+
+            // 真实词表上的动态日期/时间锚点校验：每个触发词都能命中真实锚点并紧跟其后。
+            var fixedCal = Calendar(identifier: .gregorian)
+            fixedCal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+            let fixedDate = fixedCal.date(
+                from: DateComponents(
+                    calendar: fixedCal, timeZone: fixedCal.timeZone,
+                    year: 2026, month: 12, day: 13, hour: 15, minute: 23, second: 51))!
+            let eDyn = Engine(dict: d)
+            eDyn.setEnglishDict(eng)
+            eDyn.now = { fixedDate }
+            eDyn.dynamicCalendar = fixedCal
+            let sDyn = Session(eng: eDyn)
+            for (code, anchor, firstDynamic) in [
+                ("riqi", "日期", "2026-12-13"),
+                ("jntm", "今天", "2026-12-13"),
+                ("mytm", "明天", "2026-12-14"),
+                ("zotm", "昨天", "2026-12-12"),
+                ("uijm", "时间", "15:23"),
+                ("xmzl", "现在", "15:23"),
+                ("xyqi", "星期", "星期日"),
+                ("vbji", "周几", "周日"),
+                ("nsli", "农历", "丙午年冬月初五"),
+                ("uijmio", "时间戳", "1797146631"),
+                ("date", "date", "2026-12-13"),
+                ("time", "time", "15:23"),
+                ("now", "now", "2026-12-13 15:23"),
+                ("week", "week", "星期日"),
+                ("timestamp", "timestamp", "1797146631"),
+            ] {
+                _ = sDyn.escape()
+                typeKeys(sDyn, code)
+                let texts = candidateTexts(sDyn.candidates)
+                guard let idx = texts.firstIndex(of: anchor) else {
+                    XCTFail("\(code) 首页未命中锚点「\(anchor)」，实际: \(texts)")
+                    continue
+                }
+                XCTAssertEqual(
+                    texts.dropFirst(idx + 1).first, firstDynamic,
+                    "\(code) 期望「\(anchor)」后紧跟 \(firstDynamic)，实际: \(texts)")
+            }
         }
     }
 

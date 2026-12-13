@@ -69,10 +69,13 @@ public final class Engine {
     public func setEnglishDict(_ d: EnglishDict) { english = d }
 
     /// 候选长按菜单：把词置顶到对应编码，或从自造词和词频里删掉。
-    /// 改动后立刻重建候选并落盘。
+    /// 改动后立刻重建候选并落盘。动态时间/日期候选不参与置顶和删除。
     @discardableResult
     public func manage(_ text: String, pin: Bool) -> Bool {
         guard !text.isEmpty else { return false }
+        if stream.first(where: { $0.text == text })?.isDynamic == true {
+            return false
+        }
         var changed = false
         let rawBuf = String(decoding: buf, as: UTF8.self)
         let lowerBuf = rawBuf.lowercased()
@@ -139,6 +142,12 @@ public final class Engine {
     /// 当前全小写缓冲同时命中了竞争中文词和精确英文词时记录该缓冲，
     /// 选词时写入中英偏好供后续自动反超。
     var competitiveEnglishBuf: String?
+    /// 动态日期/时间候选的时钟来源（默认取当前系统时间，单测可注入固定时间）。
+    public var now: () -> Date = Date.init
+    /// 动态日期/时间候选使用的日历与时区（nil 表示实时跟随系统日历与时区）。
+    public var dynamicCalendar: Calendar?
+    /// 当前一次 refresh 快照的时间戳，确保同一轮翻页扩容时秒数不抖动。
+    private var refreshDate: Date?
 
     struct CommitRecord {
         var freqDelta: FreqDelta?
@@ -346,6 +355,7 @@ public final class Engine {
         englishQuery = false
         afterDigit = false
         competitiveEnglishBuf = nil
+        refreshDate = nil
         picked.removeAll(keepingCapacity: true)
         pickedCode.removeAll(keepingCapacity: true)
         singles = 0
@@ -420,34 +430,40 @@ public final class Engine {
         } else {
             entryCode = String(decoding: buf.prefix(used), as: UTF8.self)
         }
-        var delta = freq?.bump(text, code: entryCode)
-        if pick == nil, consumedFullBuf, let compBuf = competitiveEnglishBuf {
-            let mixKey = freq?.bumpMixPref(compBuf, isEnglish: isASCIIWord(text))
-            if let mixKey {
-                delta?.mixKey = mixKey
-            }
-        }
+        var delta: FreqDelta?
         var learnedCode: String?
         var learnedText: String?
-        if pick == nil, c.score >> 40 == Int64(tierEnglishRaw), isLearnableEnglishWord(text) {
-            let lowerCode = text.lowercased()
-            let lowerBytes = Array(lowerCode.utf8)
-            let knownInDict = english?.containsExact(lowerBytes, display: text) ?? false
-            let knownInUser = user?.containsExact(code: lowerCode, text: text) ?? false
-            if !knownInDict && !knownInUser,
-               (freq?.count(text, code: lowerCode) ?? 0) >= englishAutoLearnThreshold,
-               user?.addEnglish(code: lowerCode, text: text) == true
-            {
-                learnedCode = lowerCode
-                learnedText = text
+        if c.isDynamic {
+            freq?.clearContext()
+        } else {
+            delta = freq?.bump(text, code: entryCode)
+            if pick == nil, consumedFullBuf, let compBuf = competitiveEnglishBuf {
+                let mixKey = freq?.bumpMixPref(compBuf, isEnglish: isASCIIWord(text))
+                if let mixKey {
+                    delta?.mixKey = mixKey
+                }
+            }
+            if pick == nil, c.score >> 40 == Int64(tierEnglishRaw), isLearnableEnglishWord(text) {
+                let lowerCode = text.lowercased()
+                let lowerBytes = Array(lowerCode.utf8)
+                let knownInDict = english?.containsExact(lowerBytes, display: text) ?? false
+                let knownInUser = user?.containsExact(code: lowerCode, text: text) ?? false
+                if !knownInDict && !knownInUser,
+                   (freq?.count(text, code: lowerCode) ?? 0) >= englishAutoLearnThreshold,
+                   user?.addEnglish(code: lowerCode, text: text) == true
+                {
+                    learnedCode = lowerCode
+                    learnedText = text
+                }
             }
         }
         // 连续单字选词与分步选词共用同一套纯中文双拼守卫：排除纠错词、英文、
-        // 以词定字、未打全的奇数简码与辅码，避免脏编码写进 userdict.tsv。
+        // 动态候选、以词定字、未打全的奇数简码与辅码，避免脏编码写进 userdict.tsv。
         let tier = c.score >> 40
         let stepScalars = text.unicodeScalars
         let stepCode = Array(buf.prefix(used))
         let isPureChineseStep = pick == nil
+            && !c.isDynamic
             && tier != Int64(tierTypo)
             && tier != Int64(tierEnglishExact)
             && tier != Int64(tierEnglishRaw)
@@ -475,6 +491,7 @@ public final class Engine {
         }
         // 确认选中非纠错、整段命中的正常中文词时，把这组落点喂给盲打热区校准。
         if pick == nil,
+           !c.isDynamic,
            c.score >> 40 != Int64(tierTypo),
            c.score >> 40 != Int64(tierEnglishRaw),
            consumedFullBuf,
@@ -529,12 +546,16 @@ public final class Engine {
             afterDigit = false
             competitiveEnglishBuf = nil
         }
-        lastCommit = CommitRecord(
-            freqDelta: delta,
-            learnedUserCode: learnedCode,
-            learnedUserText: learnedText,
-            committedAt: Date.timeIntervalSinceReferenceDate,
-            generation: generation)
+        if c.isDynamic {
+            lastCommit = nil
+        } else {
+            lastCommit = CommitRecord(
+                freqDelta: delta,
+                learnedUserCode: learnedCode,
+                learnedUserText: learnedText,
+                committedAt: Date.timeIntervalSinceReferenceDate,
+                generation: generation)
+        }
         refresh()
         return (text, true)
     }
@@ -577,9 +598,11 @@ public final class Engine {
         page = 0
         guard !buf.isEmpty else {
             competitiveEnglishBuf = nil
+            refreshDate = nil
             return
         }
         if dict == nil, english == nil, !(user?.hasEnglish ?? false) { return }
+        refreshDate = now()
         ensure(max(2 * pageSize, initialStreamSize))
     }
 
@@ -618,9 +641,40 @@ public final class Engine {
         }
         stream = englishCandidates(
             normal, includeTail: exhausted, topChinese: topChinese, hasMixed: !mixed.isEmpty)
+        stream = injectDynamicCandidates(into: stream)
         if page * pageSize < stream.count {
             setPage(page)
         }
+    }
+
+    /// 内置日期/时间/星期/农历/时间戳动态候选：仅在全小写精确匹配触发编码时注入，
+    /// 紧跟在对应锚点词（如「时间」「日期」「date」）之后，绝不抢占首位。
+    func injectDynamicCandidates(into base: [Candidate]) -> [Candidate] {
+        guard !buf.isEmpty,
+              buf.allSatisfy({ $0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "z") })
+        else { return base }
+        let code = String(decoding: buf, as: UTF8.self)
+        let date = refreshDate ?? now()
+        let cal = dynamicCalendar ?? Calendar.current
+        guard let match = DynamicCandidates.match(code: code, date: date, calendar: cal) else {
+            return base
+        }
+        if match.requiresEnglishQuery {
+            let hasEnglishSource = english != nil || (user?.hasEnglish ?? false)
+            guard englishQuery, hasEnglishSource else { return base }
+        }
+
+        var out = base
+        let anchorIdx = out.firstIndex { $0.text == match.anchor }
+        var insertAt = anchorIdx.map { $0 + 1 } ?? min(1, out.count)
+        let score = candidateScore(0, buf.count, buf.count)
+        for text in match.items where !hasText(out, text) {
+            out.insert(
+                Candidate(text, buf.count, score, code: code, isDynamic: true),
+                at: insertAt)
+            insertAt += 1
+        }
+        return out
     }
 
     /// 英文候选的安插规则：
@@ -965,7 +1019,10 @@ public final class Engine {
             cands = collectDict(buf, limit, cands)
         }
         if let phrases {
-            cands = mergeCandidates(cands, phrases.lookup(buf, limit, freq), limit)
+            let date = refreshDate ?? now()
+            let cal = dynamicCalendar ?? Calendar.current
+            cands = mergeCandidates(
+                cands, phrases.lookup(buf, limit, freq, date: date, calendar: cal), limit)
         }
         if let user {
             cands = mergeCandidates(cands, user.lookupChinese(buf, limit, freq, dict: dict), limit)

@@ -156,18 +156,22 @@ public final class UserDict {
         return true
     }
 
-    /// 返回编码以 prefix 开头的词条（供自定义短语 phrases.tsv 使用，含英文/邮箱等）。
-    func lookup(_ prefix: [UInt8], _ limit: Int, _ f: Freq?) -> [Candidate] {
-        lookupEntries(prefix, limit, f, isPhrases: true, dict: nil)
+    /// 返回编码以 prefix 开头的词条（供自定义短语 phrases.tsv 使用，含英文/邮箱与动态时间模板）。
+    func lookup(
+        _ prefix: [UInt8], _ limit: Int, _ f: Freq?,
+        date: Date? = nil, calendar: Calendar = .current
+    ) -> [Candidate] {
+        lookupEntries(prefix, limit, f, isPhrases: true, dict: nil, date: date, calendar: calendar)
     }
 
     /// 返回编码以 prefix 开头的中文自造词，跳过纯英文词条、不合法脏条目以及词库已收录的非置顶词。
     func lookupChinese(_ prefix: [UInt8], _ limit: Int, _ f: Freq?, dict: Dict? = nil) -> [Candidate] {
-        lookupEntries(prefix, limit, f, isPhrases: false, dict: dict)
+        lookupEntries(prefix, limit, f, isPhrases: false, dict: dict, date: nil, calendar: .current)
     }
 
     private func lookupEntries(
-        _ prefix: [UInt8], _ limit: Int, _ f: Freq?, isPhrases: Bool, dict: Dict?
+        _ prefix: [UInt8], _ limit: Int, _ f: Freq?, isPhrases: Bool, dict: Dict?,
+        date: Date?, calendar: Calendar
     ) -> [Candidate] {
         guard !prefix.isEmpty, limit > 0 else { return [] }
         let p = String(decoding: prefix, as: UTF8.self)
@@ -182,15 +186,22 @@ public final class UserDict {
                     continue
                 }
             }
+            var text = e.text
+            var isDynamic = false
+            if isPhrases, let date, text.contains("{") {
+                let expanded = DynamicCandidates.expandTemplate(text, date: date, calendar: calendar)
+                text = expanded.text
+                isDynamic = expanded.expanded
+            }
             let codeLen = e.code.utf8.count
             let weight = isPhrases ? max(e.weight, phraseWeight) : e.weight
+            let freqBoost = isDynamic ? 0 : (f?.boost(text, code: e.code) ?? 0)
             out = insertCandidate(
                 out,
                 Candidate(
-                    e.text, codeLen,
-                    candidateScore(weight, codeLen, prefix.count)
-                        + (f?.boost(e.text, code: e.code) ?? 0),
-                    code: e.code),
+                    text, codeLen,
+                    candidateScore(weight, codeLen, prefix.count) + freqBoost,
+                    code: e.code, isDynamic: isDynamic),
                 limit)
         }
         return out
