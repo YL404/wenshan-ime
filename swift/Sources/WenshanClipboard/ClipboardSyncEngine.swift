@@ -20,6 +20,7 @@ public actor ClipboardSyncEngine {
     static let assetRecordType = "ClipboardImageAsset"
 
     private let containerIdentifier: String
+    private let enablePushSubscription: Bool
     private let store: ClipboardStore
     private let onDidUpdate: @Sendable () async -> Void
     private let onStatusChange: @Sendable (ClipboardSyncStatus) async -> Void
@@ -33,15 +34,20 @@ public actor ClipboardSyncEngine {
     private var assetZoneReady = false
     private var hasFetchedItemZoneOnce = false
     private var started = false
+    private var isStarting = false
+    private var lastAllowed = false
+    private var inFlightFetchTask: Task<Void, Never>?
 
     public init(
         containerIdentifier: String = ClipboardDefaults.cloudKitContainerIdentifier,
+        enablePushSubscription: Bool = true,
         store: ClipboardStore,
         onDidUpdate: @escaping @Sendable () async -> Void,
         onStatusChange: @escaping @Sendable (ClipboardSyncStatus) async -> Void,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
         self.containerIdentifier = containerIdentifier
+        self.enablePushSubscription = enablePushSubscription
         self.store = store
         self.onDidUpdate = onDidUpdate
         self.onStatusChange = onStatusChange
@@ -57,9 +63,11 @@ public actor ClipboardSyncEngine {
         status
     }
 
-    /// 检查权限与 iCloud 账号后启动 CKSyncEngine；无权限或未登录时安全降级为本地模式。
+    /// 检查权限与 iCloud 账号后启动 CKSyncEngine；无权限或未登录时安全降级为本地模式，
+    /// 后续重新获得权限或网络恢复时允许再次尝试启动。
     public func start(allowed: Bool = true) async {
-        guard !started else { return }
+        lastAllowed = allowed
+        guard !started, !isStarting else { return }
         guard allowed else {
             await setStatus(.unavailable("未开启完全访问，仅本机保存"))
             return
@@ -68,6 +76,9 @@ public actor ClipboardSyncEngine {
             await setStatus(.unavailable("当前构建未启用 iCloud 权限"))
             return
         }
+
+        isStarting = true
+        defer { isStarting = false }
 
         let ckContainer = CKContainer(identifier: containerIdentifier)
         self.container = ckContainer
@@ -88,20 +99,23 @@ public actor ClipboardSyncEngine {
         let bridge = DelegateBridge(owner: self)
         self.delegateBridge = bridge
 
-        let config = CKSyncEngine.Configuration(
+        var config = CKSyncEngine.Configuration(
             database: ckContainer.privateCloudDatabase,
             stateSerialization: serializedState,
             delegate: bridge
         )
+        if !enablePushSubscription {
+            config.subscriptionID = nil
+        }
         let syncEngine = CKSyncEngine(config)
         self.engine = syncEngine
         self.started = true
-        log("CKSyncEngine 启动 container=\(containerIdentifier) restored=\(serializedState != nil)")
+        log("CKSyncEngine 启动 container=\(containerIdentifier) restored=\(serializedState != nil) push=\(enablePushSubscription)")
 
         await setStatus(.idle)
         // 先拉取远端已有变更（建立 zoneState 并写入已有记录的 systemFields），
         // 再把本地尚未同步过的记录（含引擎初始化前或另一进程写入的条目）排队补传。
-        await fetchChangesNow(forceZoneFetch: serializedState == nil)
+        await fetchChangesNow(forceZoneFetch: true, includeDatabaseScope: serializedState == nil)
 
         if serializedState == nil {
             let zone = CKRecordZone(zoneID: Self.itemZoneID)
@@ -112,16 +126,58 @@ public actor ClipboardSyncEngine {
     }
 
     /// 主动向 CloudKit 拉取增量变更，并补传本地尚未同步的条目。
-    public func fetchChangesNow(forceZoneFetch: Bool = false) async {
+    /// 若此前冷启动失败或尚未就绪，允许在有权限时自动补齐启动，避免静默哑火。
+    public func fetchChangesNow(
+        forceZoneFetch: Bool = true,
+        includeDatabaseScope: Bool = false,
+        allowStartRetry: Bool = true
+    ) async {
+        if engine == nil {
+            guard allowStartRetry else { return }
+            await start(allowed: true)
+            return
+        }
+
+        if let existing = inFlightFetchTask {
+            await existing.value
+            return
+        }
+
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performFetchChanges(
+                forceZoneFetch: forceZoneFetch,
+                includeDatabaseScope: includeDatabaseScope
+            )
+        }
+        inFlightFetchTask = task
+        await task.value
+        inFlightFetchTask = nil
+    }
+
+    private func performFetchChanges(forceZoneFetch: Bool, includeDatabaseScope: Bool) async {
         guard let engine else { return }
         lastCycleError = nil
         await setStatus(.syncing)
         do {
-            try await engine.fetchChanges(.init(scope: .all))
-            // 仅在首次拉取或显式要求时补拉一次 ClipboardZone，避免每次刷新都跑两趟 RTT。
+            // 仅有一个同步区 ClipboardZone：显式刷新时直接按 Zone 拉取增量，避免无 APNs 的扩展
+            // 被数据库级 change token 延迟挡住；首次冷启或遇到 zoneNotFound 时补跑 .all。
+            if includeDatabaseScope || !hasFetchedItemZoneOnce {
+                try await engine.fetchChanges(.init(scope: .all))
+            }
             if forceZoneFetch || !hasFetchedItemZoneOnce {
-                hasFetchedItemZoneOnce = true
-                try? await engine.fetchChanges(.init(scope: .zoneIDs([Self.itemZoneID])))
+                do {
+                    try await engine.fetchChanges(.init(scope: .zoneIDs([Self.itemZoneID])))
+                    hasFetchedItemZoneOnce = true
+                } catch let ckError as CKError where ckError.code == .zoneNotFound {
+                    log("ClipboardZone 尚未建立，先拉取数据库并排队创建 Zone")
+                    let zone = CKRecordZone(zoneID: Self.itemZoneID)
+                    engine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
+                    if !includeDatabaseScope {
+                        try await engine.fetchChanges(.init(scope: .all))
+                    }
+                    hasFetchedItemZoneOnce = true
+                }
             }
             let queued = await enqueueUnsyncedLocalItems(using: engine)
             if queued > 0 {

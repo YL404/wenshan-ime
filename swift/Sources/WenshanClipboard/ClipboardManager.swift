@@ -19,10 +19,13 @@ public actor ClipboardManager {
     public let deviceName: String
 
     private var syncEngine: ClipboardSyncEngine?
+    private var syncAllowed = false
     private var status: ClipboardSyncStatus = .idle
     private var observers: [UUID: AsyncStream<ClipboardSnapshot>.Continuation] = [:]
 
     private let containerIdentifier: String
+    private let enablePushSubscription: Bool
+    private let onRemoteUpdate: (@Sendable () async -> Void)?
     private let onLog: (@Sendable (String) -> Void)?
 
     public init(
@@ -30,7 +33,9 @@ public actor ClipboardManager {
         role: String,
         deviceName: String,
         containerIdentifier: String = ClipboardDefaults.cloudKitContainerIdentifier,
+        enablePushSubscription: Bool = true,
         limits: ClipboardStore.Limits = ClipboardStore.Limits(),
+        onRemoteUpdate: (@Sendable () async -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
         self.deviceName = deviceName
@@ -40,16 +45,20 @@ public actor ClipboardManager {
             limits: limits
         )
         self.containerIdentifier = containerIdentifier
+        self.enablePushSubscription = enablePushSubscription
+        self.onRemoteUpdate = onRemoteUpdate
         self.onLog = onLog
     }
 
     public func startSync(allowed: Bool = true) async {
+        syncAllowed = allowed
         if syncEngine == nil {
             let engine = ClipboardSyncEngine(
                 containerIdentifier: containerIdentifier,
+                enablePushSubscription: enablePushSubscription,
                 store: store,
                 onDidUpdate: { [weak self] in
-                    await self?.broadcastSnapshot()
+                    await self?.handleRemoteUpdate()
                 },
                 onStatusChange: { [weak self] newStatus in
                     await self?.updateStatus(newStatus)
@@ -62,9 +71,20 @@ public actor ClipboardManager {
         await broadcastSnapshot()
     }
 
-    public func syncNow() async {
-        _ = await store.reloadFromDiskIfChanged()
-        await syncEngine?.fetchChangesNow()
+    public func syncNow(forceZoneFetch: Bool = true, allowed: Bool? = nil) async {
+        if let allowed {
+            syncAllowed = allowed
+        }
+        let changed = await store.reloadFromDiskIfChanged()
+        if changed {
+            await broadcastSnapshot()
+        }
+        if syncEngine == nil {
+            guard syncAllowed else { return }
+            await startSync(allowed: true)
+            return
+        }
+        await syncEngine?.fetchChangesNow(forceZoneFetch: forceZoneFetch, allowStartRetry: syncAllowed)
         await broadcastSnapshot()
     }
 
@@ -169,6 +189,11 @@ public actor ClipboardManager {
                 await engine.enqueueDelete(ids: deletions)
             }
         }
+    }
+
+    private func handleRemoteUpdate() async {
+        await broadcastSnapshot()
+        await onRemoteUpdate?()
     }
 
     private func updateStatus(_ newStatus: ClipboardSyncStatus) async {

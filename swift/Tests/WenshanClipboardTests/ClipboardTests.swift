@@ -138,6 +138,17 @@ final class ClipboardTests: XCTestCase {
         _ = await reader.addText("键盘新增", sourceDevice: "iPhone", now: tLater.addingTimeInterval(1))
         let merged = await reader.allItems().map(\.text)
         XCTAssertEqual(merged, ["键盘新增", "宿主新增", "跨进程写入"])
+
+        // 另一进程后台写入新记录后，本进程 markSynced 必须先从磁盘合并，不能拿旧内存覆盖写丢。
+        let tNewest = tLater.addingTimeInterval(2)
+        _ = await writer.addText("后台静默推送新增", sourceDevice: "Mac", now: tNewest)
+        await reader.markSynced(at: tNewest)
+        let afterMark = await reader.allItems().map(\.text)
+        XCTAssertEqual(afterMark, ["后台静默推送新增", "键盘新增", "宿主新增", "跨进程写入"])
+        let reloadedByWriter = await writer.reloadFromDiskIfChanged()
+        XCTAssertTrue(reloadedByWriter)
+        let writerView = await writer.allItems().map(\.text)
+        XCTAssertEqual(writerView, ["后台静默推送新增", "键盘新增", "宿主新增", "跨进程写入"])
     }
 
     func testImageCodecDownsamplesWithinBounds() throws {

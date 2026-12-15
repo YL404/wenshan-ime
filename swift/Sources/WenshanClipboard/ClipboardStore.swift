@@ -366,6 +366,7 @@ public actor ClipboardStore {
     }
 
     public func markSynced(at date: Date = Date()) {
+        _ = reloadFromDiskIfChanged()
         lastSyncedAt = date
         persistIndex()
     }

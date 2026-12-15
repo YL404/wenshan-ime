@@ -35,7 +35,7 @@ final class IOSClipboardService {
     var onSnapshotChanged: (() -> Void)?
 
     let manager: ClipboardManager
-    private var started = false
+    private var observersStarted = false
     private var isCapturingPasteboard = false
     private var updatesTask: Task<Void, Never>?
     private var thumbnailCache: [UUID: UIImage] = [:]
@@ -43,10 +43,16 @@ final class IOSClipboardService {
 
     init(role: String) {
         let deviceName = UIDevice.current.name
+        // 键盘扩展无 APNs 推送权限，关闭自动数据库订阅，依赖打开/保活期主动拉取与宿主 Darwin 通知。
+        let enablePushSubscription = role != "ios-keyboard"
         self.manager = ClipboardManager(
             directoryURL: AppGroup.clipboardDirectory(),
             role: role,
             deviceName: deviceName,
+            enablePushSubscription: enablePushSubscription,
+            onRemoteUpdate: {
+                Self.postCrossProcessNotificationStatic()
+            },
             onLog: { message in
                 Task { @MainActor in
                     let diag = KeyboardDiagnostic()
@@ -67,15 +73,16 @@ final class IOSClipboardService {
     }
 
     func start(allowed: Bool) {
-        guard !started else { return }
-        started = true
-        registerDarwinObserver()
+        if !observersStarted {
+            observersStarted = true
+            registerDarwinObserver()
 
-        updatesTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await self.manager.updates()
-            for await snap in stream {
-                self.apply(snap)
+            updatesTask = Task { [weak self] in
+                guard let self else { return }
+                let stream = await self.manager.updates()
+                for await snap in stream {
+                    self.apply(snap)
+                }
             }
         }
 
@@ -84,18 +91,18 @@ final class IOSClipboardService {
         }
     }
 
-    /// 键盘出现或宿主回到前台时调用：先刷本地 App Group 变化，再异步拉取 CloudKit 增量。
+    /// 键盘出现、打开二级页或宿主回到前台时调用：先刷本地 App Group 变化，再异步强拉 ClipboardZone 增量。
     func refreshOnAppear(syncRemote: Bool = true) {
         Task { [manager] in
             _ = await manager.reloadFromDiskIfChanged()
             if syncRemote {
-                await manager.syncNow()
+                await manager.syncNow(forceZoneFetch: true, allowed: true)
             }
         }
     }
 
-    func syncNow() async {
-        await manager.syncNow()
+    func syncNow(allowed: Bool? = nil) async {
+        await manager.syncNow(forceZoneFetch: true, allowed: allowed)
     }
 
     func togglePin(_ item: ClipboardItem) {
@@ -305,6 +312,10 @@ final class IOSClipboardService {
     }
 
     private func postCrossProcessNotification() {
+        Self.postCrossProcessNotificationStatic()
+    }
+
+    private nonisolated static func postCrossProcessNotificationStatic() {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
             CFNotificationName(clipboardDarwinNotificationName as CFString),
