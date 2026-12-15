@@ -32,12 +32,27 @@ final class TextGridView: UIView {
     private static let cellHeight: CGFloat = 44
     private static let targetCellWidth: CGFloat = 64
 
+    private struct RescuableTap {
+        let index: Int
+        let title: String
+        let startPoint: CGPoint
+        let startOffsetY: CGFloat
+        let startedAt: TimeInterval
+        let epoch: UInt64
+        let fastDecelerating: Bool
+    }
+
     private let minColumns: Int
     private let adaptsWidthToContent: Bool
     private let layout = AdaptiveTextGridLayout()
     private let collectionView: ResponsiveGridCollectionView
     private var items: [String] = []
     private var laidOutWidth: CGFloat = 0
+    private var itemsEpoch: UInt64 = 0
+    private var rescuableTap: RescuableTap?
+    private var lastScrollOffsetY: CGFloat = 0
+    private var lastScrollUptime: TimeInterval = 0
+    private var lastScrollVelocityY: CGFloat = 0
 
     init(minColumns: Int, gridIdentifier: String, adaptsWidthToContent: Bool = false) {
         self.minColumns = minColumns
@@ -66,6 +81,12 @@ final class TextGridView: UIView {
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.accessibilityIdentifier = gridIdentifier
+        collectionView.onTouchDown = { [weak self] point in
+            self?.handleTouchDown(at: point)
+        }
+        collectionView.onTouchUp = { [weak self] point in
+            self?.handleTouchUp(at: point)
+        }
         addSubview(collectionView)
         NSLayoutConstraint.activate([
             collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -94,6 +115,11 @@ final class TextGridView: UIView {
     /// 换一组内容并滚回顶部。不额外强制 layoutIfNeeded，避免与面板显隐/约束变化叠加触发两次全量布局。
     func setItems(_ items: [String]) {
         self.items = items
+        itemsEpoch &+= 1
+        rescuableTap = nil
+        lastScrollVelocityY = 0
+        lastScrollOffsetY = 0
+        lastScrollUptime = 0
         collectionView.setContentOffset(.zero, animated: false)
         collectionView.reloadData()
     }
@@ -103,8 +129,18 @@ final class TextGridView: UIView {
         collectionView
     }
 
+    func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
+        let ptInCollection = convert(point, to: collectionView)
+        if collectionView.bounds.contains(ptInCollection),
+           let inner = collectionView.hitTest(ptInCollection, with: event) {
+            return inner
+        }
+        return collectionView
+    }
+
     /// 只改字号或样式时原地刷新布局，不重置滚动位置。
     func reloadStyles() {
+        rescuableTap = nil
         layout.invalidateLayout()
         collectionView.reloadData()
     }
@@ -167,6 +203,7 @@ extension TextGridView: UICollectionViewDataSource, UICollectionViewDelegateFlow
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        rescuableTap = nil
         guard items.indices.contains(indexPath.item) else { return }
         onSelect?(indexPath.item)
     }
@@ -176,13 +213,132 @@ extension TextGridView: UICollectionViewDataSource, UICollectionViewDelegateFlow
         contextMenuConfigurationForItemAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
+        rescuableTap = nil
         guard items.indices.contains(indexPath.item),
               let menu = menuProvider?(indexPath.item) else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
     }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let offsetY = scrollView.contentOffset.y
+        if lastScrollUptime > 0 {
+            let dt = now - lastScrollUptime
+            if dt > 0.001 && dt < 0.25 {
+                lastScrollVelocityY = (offsetY - lastScrollOffsetY) / dt
+            }
+        }
+        lastScrollOffsetY = offsetY
+        lastScrollUptime = now
+        if let tap = rescuableTap, abs(offsetY - tap.startOffsetY) >= 8 {
+            rescuableTap = nil
+        }
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard let tap = rescuableTap else { return }
+        rescuableTap = nil
+        guard !tap.fastDecelerating, !decelerate else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - tap.startedAt
+        let offsetDelta = abs(scrollView.contentOffset.y - tap.startOffsetY)
+        let pan = scrollView.panGestureRecognizer.translation(in: self)
+        if tap.epoch == itemsEpoch,
+           elapsed < 0.28,
+           offsetDelta < 8,
+           abs(pan.x) < 10,
+           abs(pan.y) < 10,
+           items.indices.contains(tap.index),
+           items[tap.index] == tap.title {
+            onSelect?(tap.index)
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        rescuableTap = nil
+        lastScrollVelocityY = 0
+    }
+
+    private func handleTouchDown(at point: CGPoint) {
+        let fastDecelerating = collectionView.isDecelerating && abs(lastScrollVelocityY) >= 180
+        guard !fastDecelerating,
+              let index = itemIndex(near: point),
+              items.indices.contains(index)
+        else {
+            rescuableTap = nil
+            return
+        }
+        rescuableTap = RescuableTap(
+            index: index,
+            title: items[index],
+            startPoint: point,
+            startOffsetY: collectionView.contentOffset.y,
+            startedAt: ProcessInfo.processInfo.systemUptime,
+            epoch: itemsEpoch,
+            fastDecelerating: fastDecelerating)
+    }
+
+    /// 兜底命中缝隙或微滑动抬手：仅在 didSelectItemAt 未触发且位移/滚动极小时救回。
+    private func handleTouchUp(at point: CGPoint) {
+        guard let tap = rescuableTap else { return }
+        rescuableTap = nil
+        guard !tap.fastDecelerating else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - tap.startedAt
+        let offsetDelta = abs(collectionView.contentOffset.y - tap.startOffsetY)
+        let dx = abs(point.x - tap.startPoint.x)
+        let dy = abs(point.y - tap.startPoint.y)
+        if tap.epoch == itemsEpoch,
+           elapsed < 0.32,
+           offsetDelta < 8,
+           dx < 12,
+           dy < 12,
+           items.indices.contains(tap.index),
+           items[tap.index] == tap.title {
+            onSelect?(tap.index)
+        }
+    }
+
+    private func itemIndex(near point: CGPoint) -> Int? {
+        if let path = collectionView.indexPathForItem(at: point) {
+            return path.item
+        }
+        var best: Int?
+        var bestDistSq: CGFloat = 14 * 14
+        for cell in collectionView.visibleCells {
+            guard let path = collectionView.indexPath(for: cell) else { continue }
+            let f = cell.frame
+            let clampedX = min(max(point.x, f.minX), f.maxX)
+            let clampedY = min(max(point.y, f.minY), f.maxY)
+            let dx = point.x - clampedX
+            let dy = point.y - clampedY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                best = path.item
+            }
+        }
+        return best
+    }
 }
 
 private final class ResponsiveGridCollectionView: UICollectionView {
+    var onTouchDown: ((CGPoint) -> Void)?
+    var onTouchUp: ((CGPoint) -> Void)?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let touch = touches.first {
+            onTouchDown?(touch.location(in: self))
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let point = touches.first?.location(in: self)
+        super.touchesEnded(touches, with: event)
+        if let point {
+            onTouchUp?(point)
+        }
+    }
+
     override func touchesShouldCancel(in view: UIView) -> Bool {
         true
     }

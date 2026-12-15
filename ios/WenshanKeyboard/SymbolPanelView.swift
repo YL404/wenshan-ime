@@ -92,14 +92,14 @@ final class SymbolPanelView: UIView {
             header.addArrangedSubview(button)
         }
 
-        let close = UIButton(type: .custom)
+        let close = SymbolCloseButton(type: .custom)
         close.setImage(
             UIImage(
                 systemName: "xmark",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)),
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)),
             for: .normal)
         close.tintColor = .label
-        close.backgroundColor = .clear
+        close.backgroundColor = KeyboardPalette.gridCell
         close.layer.cornerRadius = 8
         close.layer.cornerCurve = .continuous
         close.accessibilityIdentifier = "symbol_panel_close"
@@ -151,23 +151,20 @@ final class SymbolPanelView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 面板外缘留白（左右/底部 6pt）的触摸转给分类栏或网格，消除边缘死区。
+    /// 统一处理面板内部与外缘（左右/底部 6pt）的触摸：顶部按钮按精确命中优先、最近按钮兜底，其余转给网格。
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
         let expanded = CGRect(
-            x: -10, y: -2,
-            width: bounds.width + 20, height: bounds.height + 14)
+            x: -10, y: -3,
+            width: bounds.width + 20, height: bounds.height + 15)
         guard expanded.contains(point) else { return nil }
-        if point.y <= header.frame.maxY + 2 {
-            for button in categoryButtons + [closeButton] {
-                guard let button else { continue }
-                let frameInSelf = header.convert(button.frame, to: self)
-                if frameInSelf.insetBy(dx: -3, dy: -4).contains(point) {
-                    return button
-                }
+        if point.y <= header.frame.maxY + 4 {
+            let buttons: [UIView] = categoryButtons + (closeButton.map { [$0] } ?? [])
+            if let hit = nearestHitControl(in: buttons, to: point, maxDistance: 10) {
+                return hit
             }
         }
-        return grid.edgeScrollTarget()
+        return grid.hitTarget(for: convert(point, to: grid), with: event)
     }
 
     private func select(_ index: Int, notify: Bool) {
@@ -183,5 +180,14 @@ final class SymbolPanelView: UIView {
             button.setTitleColor(active ? KeyboardPalette.accent : .label, for: .normal)
         }
         grid.setItems(symbols)
+    }
+}
+
+private final class SymbolCloseButton: UIButton {
+    override var isHighlighted: Bool {
+        didSet {
+            guard isHighlighted != oldValue else { return }
+            backgroundColor = isHighlighted ? KeyboardPalette.topBarPressed : KeyboardPalette.gridCell
+        }
     }
 }

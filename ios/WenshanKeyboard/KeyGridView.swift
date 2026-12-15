@@ -42,13 +42,17 @@ final class KeyGridView: UIView {
         let id: ObjectIdentifier
         let keyIndex: Int
         let startPoint: CGPoint
+        var lastPoint: CGPoint
         var committed = false
         var didLongPress = false
         var isPullDownActive = false
         var isTrackpad = false
         var isDeleteDrag = false
         var didClearPreeditSwipe = false
-        var trackpadAnchorX: CGFloat = 0
+        var trackpadAccumulator: CGFloat = 0
+        var lastTrackpadTime: TimeInterval = 0
+        var lastTrackpadDirection = 0
+        var lastCursorFeedbackTime: TimeInterval = 0
         var lastDragStep = 0
         var longPressTimer: Timer?
         var repeatDelayTimer: Timer?
@@ -58,6 +62,7 @@ final class KeyGridView: UIView {
             self.id = id
             self.keyIndex = keyIndex
             self.startPoint = startPoint
+            self.lastPoint = startPoint
         }
 
         func invalidateTimers() {
@@ -129,16 +134,22 @@ final class KeyGridView: UIView {
     /// 供第二期盲打热区校准注入的按字母归一化偏移（可选）。
     var calibratedCenterProvider: ((UInt8, CGRect) -> CGPoint)?
 
-    private static let pullDownThreshold: CGFloat = 20
-    private static let bottomRowPullDownThreshold: CGFloat = 14
-    private static let spaceLongPressDelay: TimeInterval = 0.28
+    private static let pullDownThreshold: CGFloat = 16
+    private static let bottomRowPullDownThreshold: CGFloat = 13
+    private static let pullDownCancelThreshold: CGFloat = 2
+    private static let spaceLongPressDelay: TimeInterval = 0.36
+    private static let spaceLongPressMaxVerticalDrift: CGFloat = 36
     private static let defaultLongPressDelay: TimeInterval = 0.42
     private static let deleteRepeatDelay: TimeInterval = 0.25
     private static let deleteRepeatInterval: TimeInterval = 0.065
     private static let deleteClearPreeditDistance: CGFloat = 28
     private static let deleteDragStep: CGFloat = 18
-    private static let spaceDragActivationDistance: CGFloat = 14
-    private static let cursorDragStep: CGFloat = 8
+    private static let cursorDragStep: CGFloat = 15.5
+    private static let cursorDirectionHysteresis: CGFloat = 4
+    private static let cursorSlowSpeed: CGFloat = 160
+    private static let cursorFastSpeed: CGFloat = 540
+    private static let cursorMaxSpeedGain: CGFloat = 1.8
+    private static let cursorFeedbackMinInterval: TimeInterval = 0.045
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -491,14 +502,15 @@ final class KeyGridView: UIView {
         let zFrame = slots[zIndex].frame
         let mFrame = slots[mIndex].frame
 
-        // 落在底行上缘紧贴 z..m 的区域：优先救回对应字母，避免打字误碰空格/回车/标点。
-        if slot.row == 3, point.x >= zFrame.minX - 8, point.x <= mFrame.maxX + 8 {
-            let allowance: CGFloat
-            if slot.spec.action == .returnKey {
-                allowance = isComposing ? 9 : 6
-            } else {
-                allowance = isComposing ? 11 : 7
-            }
+        // 落在底行上缘与 z..m 之间的缝隙（未落入底行键帽可视面内）时，优先救回对应字母，
+        // 避免打字误碰缝隙，同时绝不侵入底行标点键/空格键自身可点区域。
+        if slot.row == 3, !slot.frame.contains(point),
+           point.x >= zFrame.minX - 8, point.x <= mFrame.maxX + 8 {
+            let rowGap = max(0, slot.frame.minY - zFrame.maxY)
+            let desired: CGFloat = slot.spec.action == .returnKey
+                ? (isComposing ? 8 : 5)
+                : (isComposing ? 9 : 6)
+            let allowance = min(desired, rowGap * (isComposing ? 0.85 : 0.6))
             if point.y <= zFrame.maxY + allowance {
                 var bestLetter = zIndex
                 var bestDx = CGFloat.greatestFiniteMagnitude
@@ -621,25 +633,38 @@ final class KeyGridView: UIView {
     }
 
     private func handleTouchMoved(_ touch: UITouch, active: ActiveTouch) {
+        let previous = active.lastPoint
         let current = touch.location(in: self)
+        active.lastPoint = current
         let dx = current.x - active.startPoint.x
         let dy = current.y - active.startPoint.y
         let spec = slots[active.keyIndex].spec
 
-        // 1. 空格键触控板模式（非组合态）
+        // 1. 空格键触控板模式（仅长按进入，增量累加 + 速度曲线 + 换向迟滞，慢移精准、快划顺手）
         if spec.action == .space, !active.committed {
-            if !active.isTrackpad,
-               !(delegate?.isComposing ?? false),
-               abs(dx) >= Self.spaceDragActivationDistance,
-               abs(dx) > abs(dy) * 1.4 {
-                activateTrackpad(for: active, at: current)
-            }
             if active.isTrackpad {
-                let step = Int((current.x - active.trackpadAnchorX) / Self.cursorDragStep)
-                let delta = step - active.lastDragStep
-                if delta != 0 {
-                    active.lastDragStep = step
-                    delegate?.keyGrid(self, didPerform: .moveCursor(delta))
+                let now = touch.timestamp
+                let deltaX = current.x - previous.x
+                let dt = active.lastTrackpadTime > 0 ? max(0.004, now - active.lastTrackpadTime) : 0.016
+                active.lastTrackpadTime = now
+
+                let speed = abs(deltaX) / CGFloat(dt)
+                let gain: CGFloat
+                if speed <= Self.cursorSlowSpeed {
+                    gain = 1
+                } else {
+                    let t = min(1, (speed - Self.cursorSlowSpeed) / (Self.cursorFastSpeed - Self.cursorSlowSpeed))
+                    gain = 1 + t * (Self.cursorMaxSpeedGain - 1)
+                }
+
+                active.trackpadAccumulator += deltaX * gain
+                let steps = consumeTrackpadSteps(for: active)
+                if steps != 0 {
+                    delegate?.keyGrid(self, didPerform: .moveCursor(steps))
+                    if now - active.lastCursorFeedbackTime >= Self.cursorFeedbackMinInterval {
+                        active.lastCursorFeedbackTime = now
+                        delegate?.keyGridDidTriggerSelectionFeedback(self)
+                    }
                 }
                 return
             }
@@ -649,7 +674,7 @@ final class KeyGridView: UIView {
         if spec.pullDownAction != nil, !active.committed {
             let isBottomRow = slots[active.keyIndex].row == rowRanges.count - 1
             let threshold = isBottomRow ? Self.bottomRowPullDownThreshold : Self.pullDownThreshold
-            let slopeRatio: CGFloat = isBottomRow ? 1.05 : 1.2
+            let slopeRatio: CGFloat = isBottomRow ? 0.8 : 0.9
             if !active.isPullDownActive {
                 if dy >= threshold, dy > abs(dx) * slopeRatio {
                     active.isPullDownActive = true
@@ -657,7 +682,7 @@ final class KeyGridView: UIView {
                     delegate?.keyGridDidTriggerSelectionFeedback(self)
                     showPreviewIfNeeded(for: active, pullDown: true)
                 }
-            } else if dy < 5 {
+            } else if dy < Self.pullDownCancelThreshold {
                 active.isPullDownActive = false
                 showPreviewIfNeeded(for: active, pullDown: false)
             }
@@ -769,9 +794,10 @@ final class KeyGridView: UIView {
                     guard let self,
                           let active = self.activeTouches.first(where: { $0.id == touchID }),
                           !active.committed, !active.isTrackpad,
-                          !(self.delegate?.isComposing ?? false)
+                          !(self.delegate?.isComposing ?? false),
+                          abs(active.lastPoint.y - active.startPoint.y) <= Self.spaceLongPressMaxVerticalDrift
                     else { return }
-                    self.activateTrackpad(for: active, at: active.startPoint)
+                    self.activateTrackpad(for: active)
                 }
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -833,13 +859,42 @@ final class KeyGridView: UIView {
         active.repeatDelayTimer = delayTimer
     }
 
-    private func activateTrackpad(for active: ActiveTouch, at point: CGPoint) {
+    private func activateTrackpad(for active: ActiveTouch) {
         active.isTrackpad = true
         active.invalidateTimers()
-        active.trackpadAnchorX = point.x
-        active.lastDragStep = 0
+        active.trackpadAccumulator = 0
+        active.lastTrackpadTime = 0
+        active.lastTrackpadDirection = 0
+        active.lastCursorFeedbackTime = 0
         delegate?.keyGridDidTriggerSelectionFeedback(self)
         setTrackpadDimmed(true, exceptKeyIndex: active.keyIndex)
+    }
+
+    /// 从累加偏移量消费整步光标移动：反向第一步额外附加迟滞阈值，防止指尖微颤导致光标左右抽搐。
+    private func consumeTrackpadSteps(for active: ActiveTouch) -> Int {
+        var steps = 0
+        while true {
+            if active.trackpadAccumulator > 0 {
+                let threshold = active.lastTrackpadDirection < 0
+                    ? Self.cursorDragStep + Self.cursorDirectionHysteresis
+                    : Self.cursorDragStep
+                guard active.trackpadAccumulator >= threshold else { break }
+                active.trackpadAccumulator -= threshold
+                active.lastTrackpadDirection = 1
+                steps += 1
+            } else if active.trackpadAccumulator < 0 {
+                let threshold = active.lastTrackpadDirection > 0
+                    ? Self.cursorDragStep + Self.cursorDirectionHysteresis
+                    : Self.cursorDragStep
+                guard -active.trackpadAccumulator >= threshold else { break }
+                active.trackpadAccumulator += threshold
+                active.lastTrackpadDirection = -1
+                steps -= 1
+            } else {
+                break
+            }
+        }
+        return steps
     }
 
     private func setTrackpadDimmed(_ dimmed: Bool, exceptKeyIndex: Int?) {

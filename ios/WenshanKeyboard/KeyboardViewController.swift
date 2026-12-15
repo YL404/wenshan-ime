@@ -28,6 +28,7 @@ final class KeyboardViewController: UIInputViewController {
     private let clipboardPanel = ClipboardPanelView()
     private let clipboardService = IOSClipboardService(role: "ios-keyboard")
     private var clipboardAppearTask: Task<Void, Never>?
+    private var clipboardAutoRefreshTask: Task<Void, Never>?
     private var toolbarNotice: String?
     private var toolbarNoticeTask: Task<Void, Never>?
     private let topBar = UIView()
@@ -127,6 +128,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         clipboardAppearTask?.cancel()
         clipboardAppearTask = nil
+        stopClipboardAutoRefresh()
         keyGrid.cancelAllTouches()
         model.flush()
         model.reset()
@@ -344,7 +346,8 @@ final class KeyboardViewController: UIInputViewController {
                 if self.hasFullAccess && KeyboardSettings.autoCaptureSystemPasteboard {
                     _ = await self.clipboardService.captureSystemPasteboardIfChanged(force: false)
                 }
-                await self.clipboardService.syncNow()
+                await self.clipboardService.syncNow(allowed: self.hasFullAccess)
+                self.refreshClipboardPanel()
             }
         }
         clipboardPanel.onClose = { [weak self] in
@@ -468,6 +471,9 @@ final class KeyboardViewController: UIInputViewController {
         if overlay == .candidates {
             candidateBar.setExpanded(false)
         }
+        if overlay == .clipboard && next != .clipboard {
+            stopClipboardAutoRefresh()
+        }
         overlay = next
         candidatePanel.isHidden = next != .candidates
         symbolPanel.isHidden = next != .symbols
@@ -490,6 +496,7 @@ final class KeyboardViewController: UIInputViewController {
         case .clipboard:
             keyPreview.hide()
             refreshClipboardPanel()
+            startClipboardAutoRefresh()
             focus = clipboardPanel
         case .none:
             focus = candidateBar.isHidden ? toolbarBar : candidateBar
@@ -530,6 +537,7 @@ final class KeyboardViewController: UIInputViewController {
             setOverlay(.none)
             return
         }
+        setOverlay(.clipboard)
         clipboardService.refreshOnAppear(syncRemote: hasFullAccess)
         if hasFullAccess && KeyboardSettings.autoCaptureSystemPasteboard {
             Task { [weak self] in
@@ -537,7 +545,24 @@ final class KeyboardViewController: UIInputViewController {
                 _ = await self.clipboardService.captureSystemPasteboardIfChanged(force: false)
             }
         }
-        setOverlay(.clipboard)
+    }
+
+    /// 键盘剪贴板二级页停留期间定期拉取云端增量（键盘扩展无 APNs 静默推送），关面板或收起键盘即停。
+    private func startClipboardAutoRefresh() {
+        stopClipboardAutoRefresh()
+        guard hasFullAccess else { return }
+        clipboardAutoRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled, let self, self.overlay == .clipboard else { break }
+                await self.clipboardService.syncNow(allowed: self.hasFullAccess)
+            }
+        }
+    }
+
+    private func stopClipboardAutoRefresh() {
+        clipboardAutoRefreshTask?.cancel()
+        clipboardAutoRefreshTask = nil
     }
 
     private func refreshClipboardPanel() {
@@ -712,7 +737,7 @@ final class KeyboardViewController: UIInputViewController {
                 case .syncing:
                     toolbarBar.setStatus("剪贴板 · 同步中…")
                 case .error(let msg):
-                    toolbarBar.setStatus("同步异常", isError: true, hint: msg)
+                    toolbarBar.setStatus("同步异常 · \(msg)", isError: true, hint: msg)
                 case .unavailable(let reason):
                     toolbarBar.setStatus(reason)
                 case .idle, .synced:
@@ -939,23 +964,24 @@ private final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
            let target = toolbarBar.hitTarget(for: convert(point, to: toolbarBar), with: event) {
             return target
         }
+        // 活跃二级面板优先按自身扩展热区与最近控件策略命中，避免面板内部图标缝隙落空。
+        if let candidatePanel,
+           !candidatePanel.isHidden,
+           let target = candidatePanel.hitTarget(for: convert(point, to: candidatePanel), with: event) {
+            return target
+        }
+        if let symbolPanel,
+           !symbolPanel.isHidden,
+           let target = symbolPanel.hitTarget(for: convert(point, to: symbolPanel), with: event) {
+            return target
+        }
+        if let clipboardPanel,
+           !clipboardPanel.isHidden,
+           let target = clipboardPanel.hitTarget(for: convert(point, to: clipboardPanel), with: event) {
+            return target
+        }
         let hit = super.hitTest(point, with: event)
         if hit == nil || hit === self || hit === rootView || hit === topBar {
-            if let candidatePanel,
-               !candidatePanel.isHidden,
-               let target = candidatePanel.hitTarget(for: convert(point, to: candidatePanel), with: event) {
-                return target
-            }
-            if let symbolPanel,
-               !symbolPanel.isHidden,
-               let target = symbolPanel.hitTarget(for: convert(point, to: symbolPanel), with: event) {
-                return target
-            }
-            if let clipboardPanel,
-               !clipboardPanel.isHidden,
-               let target = clipboardPanel.hitTarget(for: convert(point, to: clipboardPanel), with: event) {
-                return target
-            }
             if let keyGrid,
                keyGrid.isUserInteractionEnabled,
                keyGrid.alpha > 0.01 {

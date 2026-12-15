@@ -30,6 +30,7 @@ final class ClipboardPanelView: UIView {
     private let importButton = PanelActionButton()
     private let refreshButton = PanelActionButton()
     private let closeButton = PanelActionButton()
+    private let refreshControl = UIRefreshControl()
     private let collectionView: UICollectionView
     private let emptyStack = UIStackView()
     private let emptyIcon = UIImageView()
@@ -63,11 +64,11 @@ final class ClipboardPanelView: UIView {
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
             header.topAnchor.constraint(equalTo: topAnchor, constant: 1),
-            header.heightAnchor.constraint(equalToConstant: 32),
+            header.heightAnchor.constraint(equalToConstant: 36),
 
             collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            collectionView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5),
+            collectionView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
             collectionView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             emptyStack.centerXAnchor.constraint(equalTo: collectionView.centerXAnchor),
@@ -113,19 +114,21 @@ final class ClipboardPanelView: UIView {
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
         let expanded = CGRect(
-            x: -10, y: -2,
-            width: bounds.width + 20, height: bounds.height + 14)
+            x: -10, y: -3,
+            width: bounds.width + 20, height: bounds.height + 15)
         guard expanded.contains(point) else { return nil }
-        if point.y <= header.frame.maxY + 4 {
+        if point.y <= header.frame.maxY + 6 {
             let controls: [UIView] = [allButton, pinnedButton, imagesButton, importButton, refreshButton, closeButton]
-            for control in controls {
-                let frameInSelf = control.convert(control.bounds, to: self)
-                if frameInSelf.insetBy(dx: -3, dy: -5).contains(point) {
-                    return control
-                }
+            if let hit = nearestHitControl(in: controls, to: point, maxDistance: 12) {
+                return hit
             }
         }
-        return hitTest(point, with: event)
+        let ptInCollection = convert(point, to: collectionView)
+        if collectionView.bounds.contains(ptInCollection),
+           let inner = collectionView.hitTest(ptInCollection, with: event) {
+            return inner
+        }
+        return collectionView
     }
 
     // MARK: - 构建子视图
@@ -162,7 +165,7 @@ final class ClipboardPanelView: UIView {
             filterStack.topAnchor.constraint(equalTo: filterTrack.topAnchor, constant: 2),
             filterStack.bottomAnchor.constraint(equalTo: filterTrack.bottomAnchor, constant: -2),
             filterTrack.widthAnchor.constraint(equalToConstant: 146),
-            filterTrack.heightAnchor.constraint(equalToConstant: 30),
+            filterTrack.heightAnchor.constraint(equalToConstant: 32),
         ])
 
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -172,14 +175,14 @@ final class ClipboardPanelView: UIView {
         var importConfig = UIButton.Configuration.plain()
         importConfig.image = UIImage(
             systemName: "arrow.down.doc",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold))
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
         importConfig.imagePadding = 4
-        importConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 9, bottom: 0, trailing: 10)
+        importConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 11)
         var titleAttr = AttributedString("存入")
-        titleAttr.font = .systemFont(ofSize: 12, weight: .medium)
+        titleAttr.font = .systemFont(ofSize: 12.5, weight: .medium)
         importConfig.attributedTitle = titleAttr
         importButton.configuration = importConfig
-        importButton.layer.cornerRadius = 14
+        importButton.layer.cornerRadius = 16
         importButton.layer.cornerCurve = .continuous
         importButton.accessibilityIdentifier = "clipboard_import_local"
         importButton.accessibilityLabel = "存入本机剪贴板"
@@ -212,11 +215,11 @@ final class ClipboardPanelView: UIView {
         header.addArrangedSubview(closeButton)
 
         NSLayoutConstraint.activate([
-            importButton.heightAnchor.constraint(equalToConstant: 28),
-            refreshButton.widthAnchor.constraint(equalToConstant: 28),
-            refreshButton.heightAnchor.constraint(equalToConstant: 28),
-            closeButton.widthAnchor.constraint(equalToConstant: 28),
-            closeButton.heightAnchor.constraint(equalToConstant: 28),
+            importButton.heightAnchor.constraint(equalToConstant: 32),
+            refreshButton.widthAnchor.constraint(equalToConstant: 32),
+            refreshButton.heightAnchor.constraint(equalToConstant: 32),
+            closeButton.widthAnchor.constraint(equalToConstant: 32),
+            closeButton.heightAnchor.constraint(equalToConstant: 32),
         ])
 
         addSubview(header)
@@ -251,10 +254,10 @@ final class ClipboardPanelView: UIView {
         button.setImage(
             UIImage(
                 systemName: symbol,
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)),
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)),
             for: .normal)
         button.tintColor = .label
-        button.layer.cornerRadius = 14
+        button.layer.cornerRadius = 16
         button.layer.cornerCurve = .continuous
         button.accessibilityIdentifier = id
         button.accessibilityLabel = label
@@ -264,6 +267,8 @@ final class ClipboardPanelView: UIView {
     private func buildCollectionView() {
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = .clear
+        collectionView.delaysContentTouches = false
+        collectionView.canCancelContentTouches = true
         collectionView.alwaysBounceVertical = true
         collectionView.showsVerticalScrollIndicator = false
         collectionView.contentInset = UIEdgeInsets(top: 1, left: 0, bottom: 8, right: 0)
@@ -274,6 +279,10 @@ final class ClipboardPanelView: UIView {
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(ClipboardRowCell.self, forCellWithReuseIdentifier: ClipboardRowCell.reuseID)
+        refreshControl.addAction(UIAction { [weak self] _ in
+            self?.onRefresh?()
+        }, for: .valueChanged)
+        collectionView.refreshControl = refreshControl
         addSubview(collectionView)
     }
 
@@ -300,6 +309,9 @@ final class ClipboardPanelView: UIView {
     }
 
     private func setSyncing(_ syncing: Bool) {
+        if !syncing, refreshControl.isRefreshing {
+            refreshControl.endRefreshing()
+        }
         guard syncing != isSyncing else { return }
         isSyncing = syncing
         let key = "wenshan.refresh.spin"
@@ -489,6 +501,12 @@ private final class PanelActionButton: UIButton {
     }
     var pressedBackgroundColor: UIColor = .clear
 
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = max(0, (44 - bounds.width) / 2)
+        let dy = max(0, (44 - bounds.height) / 2)
+        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
+    }
+
     override var isHighlighted: Bool {
         didSet {
             guard isHighlighted != oldValue else { return }
@@ -661,6 +679,12 @@ private final class ClipboardRowCell: UICollectionViewCell {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = max(0, (44 - bounds.width) / 2)
+        let dy = max(0, (44 - bounds.height) / 2)
+        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
     }
 
     override var isHighlighted: Bool {

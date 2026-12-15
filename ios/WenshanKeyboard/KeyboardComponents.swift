@@ -406,3 +406,31 @@ final class TextWidthMeasurer {
         return count > 0 ? count : nil
     }
 }
+
+extension UIView {
+    /// 优先精确命中控件可视矩形，否则在 maxDistance 内归属到最近控件，消除按钮缝隙死区且不跨界互抢。
+    func nearestHitControl(
+        in controls: [UIView],
+        to point: CGPoint,
+        maxDistance: CGFloat
+    ) -> UIView? {
+        var best: UIView?
+        var bestDistSq = maxDistance * maxDistance
+        for control in controls where !control.isHidden && control.isUserInteractionEnabled {
+            let rect = control.convert(control.bounds, to: self)
+            if rect.contains(point) {
+                return control
+            }
+            let clampedX = min(max(point.x, rect.minX), rect.maxX)
+            let clampedY = min(max(point.y, rect.minY), rect.maxY)
+            let dx = point.x - clampedX
+            let dy = point.y - clampedY
+            let distSq = dx * dx + dy * dy
+            if distSq <= bestDistSq {
+                bestDistSq = distSq
+                best = control
+            }
+        }
+        return best
+    }
+}

@@ -309,7 +309,7 @@ struct KeyLayoutBuilder {
             title: "空格",
             identifier: "key_space",
             accessibilityLabel: "空格",
-            accessibilityHint: "长按或左右拖动移动光标",
+            accessibilityHint: "长按并左右拖动移动光标",
             action: .space,
             showsPreview: false,
             isFunctionKey: isFunction,

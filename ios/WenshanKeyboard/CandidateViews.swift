@@ -26,6 +26,12 @@ private final class InstantToolbarButton: UIButton {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = max(0, (44 - bounds.width) / 2)
+        let dy = max(0, (44 - bounds.height) / 2)
+        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
+    }
+
     override var isHighlighted: Bool {
         didSet {
             guard isHighlighted != oldValue else { return }
@@ -141,19 +147,13 @@ final class ToolbarBar: UIView {
         clipboardButton.setIcon(toolbarIcon(active ? "doc.on.clipboard.fill" : "doc.on.clipboard", pointSize: 15))
     }
 
-    /// 顶栏外缘优先命中右侧功能按钮，避免空闲态边缘死区。
+    /// 顶栏外缘优先命中右侧功能按钮（精确命中优先、缝隙按最近按钮归属），避免相邻图标互抢或边缘死区。
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
         guard point.x >= -10, point.x <= bounds.width + 10,
-              point.y >= -10, point.y <= bounds.height + 3
+              point.y >= -10, point.y <= bounds.height + 2
         else { return nil }
-        if dismissButton.frame.insetBy(dx: -4, dy: -6).contains(point) {
-            return dismissButton
-        }
-        if clipboardButton.frame.insetBy(dx: -4, dy: -6).contains(point) {
-            return clipboardButton
-        }
-        return nil
+        return nearestHitControl(in: [clipboardButton, dismissButton], to: point, maxDistance: 10)
     }
 }
 
@@ -345,13 +345,11 @@ final class CandidateBar: UIView {
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
         guard point.x >= -10, point.x <= bounds.width + 10,
-              point.y >= -10, point.y <= bounds.height + 3
+              point.y >= -10, point.y <= bounds.height + 2
         else { return nil }
-        if expandButton.isEnabled, expandButton.frame.insetBy(dx: -2, dy: -6).contains(point) {
-            return expandButton
-        }
-        if dismissButton.frame.insetBy(dx: -4, dy: -6).contains(point) {
-            return dismissButton
+        let buttons: [UIView] = (expandButton.isEnabled ? [expandButton] : []) + [dismissButton]
+        if let hit = nearestHitControl(in: buttons, to: point, maxDistance: 9) {
+            return hit
         }
         guard !collectionView.isHidden, collectionView.bounds.width > 0 else { return nil }
         let maxX = collectionView.frame.maxX + 4
@@ -836,22 +834,18 @@ final class CandidatePanel: UIView {
         grid.reloadStyles()
     }
 
-    /// 面板外缘留白（左右/底部 6pt）的触摸转给网格或筛选栏，消除边缘死区。
+    /// 统一处理面板内部与外缘（左右/底部 6pt）的触摸：筛选按钮精确优先、最近兜底，其余转给网格。
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
         let expanded = CGRect(
-            x: -10, y: -2,
-            width: bounds.width + 20, height: bounds.height + 14)
+            x: -10, y: -3,
+            width: bounds.width + 20, height: bounds.height + 15)
         guard expanded.contains(point) else { return nil }
-        if !filterBar.isHidden, point.y <= filterBar.frame.maxY + 2 {
-            for button in filterButtons {
-                let frameInSelf = filterBar.convert(button.frame, to: self)
-                if frameInSelf.insetBy(dx: -3, dy: -4).contains(point) {
-                    return button
-                }
-            }
+        if !filterBar.isHidden, point.y <= filterBar.frame.maxY + 4,
+           let hit = nearestHitControl(in: filterButtons, to: point, maxDistance: 10) {
+            return hit
         }
-        return grid.edgeScrollTarget()
+        return grid.hitTarget(for: convert(point, to: grid), with: event)
     }
 
     private func selectFilter(_ filter: Filter) {
