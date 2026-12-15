@@ -34,8 +34,8 @@ public actor ClipboardSyncEngine {
     private var assetZoneReady = false
     private var hasFetchedItemZoneOnce = false
     private var started = false
-    private var isStarting = false
     private var lastAllowed = false
+    private var startTask: Task<Void, Never>?
     private var inFlightFetchTask: Task<Void, Never>?
 
     public init(
@@ -67,7 +67,11 @@ public actor ClipboardSyncEngine {
     /// 后续重新获得权限或网络恢复时允许再次尝试启动。
     public func start(allowed: Bool = true) async {
         lastAllowed = allowed
-        guard !started, !isStarting else { return }
+        guard !started else { return }
+        if let existing = startTask {
+            await existing.value
+            return
+        }
         guard allowed else {
             await setStatus(.unavailable("未开启完全访问，仅本机保存"))
             return
@@ -77,9 +81,16 @@ public actor ClipboardSyncEngine {
             return
         }
 
-        isStarting = true
-        defer { isStarting = false }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performStart()
+        }
+        startTask = task
+        await task.value
+        startTask = nil
+    }
 
+    private func performStart() async {
         let ckContainer = CKContainer(identifier: containerIdentifier)
         self.container = ckContainer
 
