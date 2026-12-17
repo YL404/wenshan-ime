@@ -57,15 +57,19 @@ final class SymbolPanelView: UIView {
     ]
 
     private let header = UIStackView()
+    private let categoryControl: PanelSegmentedControl
+    private let closeButton = PanelIconButton(type: .custom)
     private let grid = TextGridView(minColumns: 5, gridIdentifier: "symbol_panel_grid")
     private static let symbolFont = UIFont.systemFont(ofSize: 20)
     private static let longSymbolFont = UIFont.systemFont(ofSize: 13)
-    private var categoryButtons: [UIButton] = []
-    private var closeButton: UIButton!
     private var selectedCategoryIndex = -1
     private var symbols: [String] = []
 
     override init(frame: CGRect) {
+        self.categoryControl = PanelSegmentedControl(
+            segments: Self.categories.enumerated().map {
+                .init(title: $0.element.title, accessibilityIdentifier: "symbol_category_\($0.offset)")
+            })
         super.init(frame: frame)
 
         translatesAutoresizingMaskIntoConstraints = false
@@ -74,41 +78,32 @@ final class SymbolPanelView: UIView {
         backgroundColor = .clear
 
         header.axis = .horizontal
-        header.spacing = 4
-        header.distribution = .fillEqually
+        header.alignment = .center
+        header.spacing = 8
         header.translatesAutoresizingMaskIntoConstraints = false
 
-        for (index, category) in Self.categories.enumerated() {
-            let button = UIButton(type: .custom)
-            button.setTitle(category.title, for: .normal)
-            button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-            button.layer.cornerRadius = 8
-            button.layer.cornerCurve = .continuous
-            button.accessibilityIdentifier = "symbol_category_\(index)"
-            button.addAction(UIAction { [weak self] _ in
-                self?.select(index, notify: true)
-            }, for: .touchDown)
-            categoryButtons.append(button)
-            header.addArrangedSubview(button)
+        categoryControl.onSelect = { [weak self] index in
+            self?.select(index, notify: true)
         }
 
-        let close = SymbolCloseButton(type: .custom)
-        close.setImage(
+        closeButton.setImage(
             UIImage(
                 systemName: "xmark",
                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)),
             for: .normal)
-        close.tintColor = .label
-        close.backgroundColor = KeyboardPalette.gridCell
-        close.layer.cornerRadius = 8
-        close.layer.cornerCurve = .continuous
-        close.accessibilityIdentifier = "symbol_panel_close"
-        close.accessibilityLabel = "关闭符号面板"
-        close.addAction(UIAction { [weak self] _ in
+        closeButton.tintColor = .label
+        closeButton.restingBackgroundColor = KeyboardPalette.gridCell
+        closeButton.pressedBackgroundColor = KeyboardPalette.topBarPressed
+        closeButton.layer.cornerRadius = 16
+        closeButton.layer.cornerCurve = .continuous
+        closeButton.accessibilityIdentifier = "symbol_panel_close"
+        closeButton.accessibilityLabel = "关闭符号面板"
+        closeButton.addAction(UIAction { [weak self] _ in
             self?.onClose?()
         }, for: .touchDown)
-        closeButton = close
-        header.addArrangedSubview(close)
+
+        header.addArrangedSubview(categoryControl)
+        header.addArrangedSubview(closeButton)
 
         grid.style = { index, text in
             TextGridView.Style(
@@ -135,8 +130,11 @@ final class SymbolPanelView: UIView {
         NSLayoutConstraint.activate([
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            header.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             header.heightAnchor.constraint(equalToConstant: 36),
+
+            closeButton.widthAnchor.constraint(equalToConstant: 32),
+            closeButton.heightAnchor.constraint(equalToConstant: 32),
 
             grid.leadingAnchor.constraint(equalTo: leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -151,6 +149,12 @@ final class SymbolPanelView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func refreshAppearance() {
+        categoryControl.setAccentColor(KeyboardPalette.accent)
+        closeButton.restingBackgroundColor = KeyboardPalette.gridCell
+        closeButton.pressedBackgroundColor = KeyboardPalette.topBarPressed
+    }
+
     /// 统一处理面板内部与外缘（左右/底部 6pt）的触摸：顶部按钮按精确命中优先、最近按钮兜底，其余转给网格。
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
@@ -159,7 +163,7 @@ final class SymbolPanelView: UIView {
             width: bounds.width + 20, height: bounds.height + 15)
         guard expanded.contains(point) else { return nil }
         if point.y <= header.frame.maxY + 4 {
-            let buttons: [UIView] = categoryButtons + (closeButton.map { [$0] } ?? [])
+            let buttons: [UIView] = categoryControl.buttons + [closeButton]
             if let hit = nearestHitControl(in: buttons, to: point, maxDistance: 10) {
                 return hit
             }
@@ -170,24 +174,11 @@ final class SymbolPanelView: UIView {
     private func select(_ index: Int, notify: Bool) {
         guard Self.categories.indices.contains(index), index != selectedCategoryIndex else { return }
         selectedCategoryIndex = index
+        categoryControl.select(index, notify: false)
         if notify {
             onCategoryChanged?()
         }
         symbols = Self.categories[index].symbols
-        for (buttonIndex, button) in categoryButtons.enumerated() {
-            let active = buttonIndex == index
-            button.backgroundColor = active ? KeyboardPalette.key : KeyboardPalette.gridCell
-            button.setTitleColor(active ? KeyboardPalette.accent : .label, for: .normal)
-        }
         grid.setItems(symbols)
-    }
-}
-
-private final class SymbolCloseButton: UIButton {
-    override var isHighlighted: Bool {
-        didSet {
-            guard isHighlighted != oldValue else { return }
-            backgroundColor = isHighlighted ? KeyboardPalette.topBarPressed : KeyboardPalette.gridCell
-        }
     }
 }

@@ -21,15 +21,15 @@ final class ClipboardPanelView: UIView {
     var thumbnailProvider: ((UUID, @escaping @MainActor (UIImage?) -> Void) -> UIImage?)?
 
     private let header = UIStackView()
-    private let filterTrack = UIView()
-    private let filterStack = UIStackView()
-    private let allButton = UIButton(type: .custom)
-    private let pinnedButton = UIButton(type: .custom)
-    private let imagesButton = UIButton(type: .custom)
+    private let filterControl = PanelSegmentedControl(segments: [
+        .init(title: "全部", accessibilityIdentifier: "clipboard_filter_all"),
+        .init(title: "置顶", accessibilityIdentifier: "clipboard_filter_pinned"),
+        .init(title: "图片", accessibilityIdentifier: "clipboard_filter_images"),
+    ])
     private let spacer = UIView()
-    private let importButton = PanelActionButton()
-    private let refreshButton = PanelActionButton()
-    private let closeButton = PanelActionButton()
+    private let importButton = PanelIconButton()
+    private let refreshButton = PanelIconButton()
+    private let closeButton = PanelIconButton()
     private let refreshControl = UIRefreshControl()
     private let collectionView: UICollectionView
     private let emptyStack = UIStackView()
@@ -61,9 +61,9 @@ final class ClipboardPanelView: UIView {
         buildEmptyView()
 
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            header.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             header.heightAnchor.constraint(equalToConstant: 36),
 
             collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -118,7 +118,7 @@ final class ClipboardPanelView: UIView {
             width: bounds.width + 20, height: bounds.height + 15)
         guard expanded.contains(point) else { return nil }
         if point.y <= header.frame.maxY + 6 {
-            let controls: [UIView] = [allButton, pinnedButton, imagesButton, importButton, refreshButton, closeButton]
+            let controls: [UIView] = filterControl.buttons + [importButton, refreshButton, closeButton]
             if let hit = nearestHitControl(in: controls, to: point, maxDistance: 12) {
                 return hit
             }
@@ -139,34 +139,16 @@ final class ClipboardPanelView: UIView {
         header.spacing = 6
         header.translatesAutoresizingMaskIntoConstraints = false
 
-        filterTrack.translatesAutoresizingMaskIntoConstraints = false
-        filterTrack.backgroundColor = UIColor.tertiarySystemFill
-        filterTrack.layer.cornerRadius = 9
-        filterTrack.layer.cornerCurve = .continuous
-
-        filterStack.axis = .horizontal
-        filterStack.alignment = .fill
-        filterStack.distribution = .fillEqually
-        filterStack.spacing = 2
-        filterStack.translatesAutoresizingMaskIntoConstraints = false
-
-        configureFilterButton(allButton, title: "全部", filter: .all, id: "clipboard_filter_all")
-        configureFilterButton(pinnedButton, title: "置顶", filter: .pinned, id: "clipboard_filter_pinned")
-        configureFilterButton(imagesButton, title: "图片", filter: .images, id: "clipboard_filter_images")
-
-        filterStack.addArrangedSubview(allButton)
-        filterStack.addArrangedSubview(pinnedButton)
-        filterStack.addArrangedSubview(imagesButton)
-        filterTrack.addSubview(filterStack)
-
-        NSLayoutConstraint.activate([
-            filterStack.leadingAnchor.constraint(equalTo: filterTrack.leadingAnchor, constant: 2),
-            filterStack.trailingAnchor.constraint(equalTo: filterTrack.trailingAnchor, constant: -2),
-            filterStack.topAnchor.constraint(equalTo: filterTrack.topAnchor, constant: 2),
-            filterStack.bottomAnchor.constraint(equalTo: filterTrack.bottomAnchor, constant: -2),
-            filterTrack.widthAnchor.constraint(equalToConstant: 146),
-            filterTrack.heightAnchor.constraint(equalToConstant: 32),
-        ])
+        filterControl.onSelect = { [weak self] index in
+            guard let self, let next = Filter(rawValue: index), self.filter != next else { return }
+            self.filter = next
+            self.rebuildVisibleItems()
+        }
+        let filterWidth = filterControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 132)
+        filterWidth.priority = .defaultHigh
+        let filterMaxWidth = filterControl.widthAnchor.constraint(lessThanOrEqualToConstant: 186)
+        filterWidth.isActive = true
+        filterMaxWidth.isActive = true
 
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -208,7 +190,7 @@ final class ClipboardPanelView: UIView {
             self?.onClose?()
         }
 
-        header.addArrangedSubview(filterTrack)
+        header.addArrangedSubview(filterControl)
         header.addArrangedSubview(spacer)
         header.addArrangedSubview(importButton)
         header.addArrangedSubview(refreshButton)
@@ -225,27 +207,8 @@ final class ClipboardPanelView: UIView {
         addSubview(header)
     }
 
-    private func configureFilterButton(
-        _ button: UIButton,
-        title: String,
-        filter: Filter,
-        id: String
-    ) {
-        button.setTitle(title, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
-        button.layer.cornerRadius = 7
-        button.layer.cornerCurve = .continuous
-        button.accessibilityIdentifier = id
-        button.addAction(UIAction { [weak self] _ in
-            guard let self, self.filter != filter else { return }
-            self.filter = filter
-            self.rebuildVisibleItems()
-            self.updateFilterAppearance()
-        }, for: .touchDown)
-    }
-
     private func configureCircularIconButton(
-        _ button: PanelActionButton,
+        _ button: PanelIconButton,
         symbol: String,
         id: String,
         label: String,
@@ -316,14 +279,19 @@ final class ClipboardPanelView: UIView {
         isSyncing = syncing
         let key = "wenshan.refresh.spin"
         if syncing {
-            let anim = CABasicAnimation(keyPath: "transform.rotation.z")
-            anim.fromValue = 0
-            anim.toValue = CGFloat.pi * 2
-            anim.duration = 0.9
-            anim.repeatCount = .infinity
-            refreshButton.imageView?.layer.add(anim, forKey: key)
+            if UIAccessibility.isReduceMotionEnabled {
+                refreshButton.tintColor = accentColor
+            } else {
+                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+                anim.fromValue = 0
+                anim.toValue = CGFloat.pi * 2
+                anim.duration = 0.9
+                anim.repeatCount = .infinity
+                refreshButton.imageView?.layer.add(anim, forKey: key)
+            }
         } else {
             refreshButton.imageView?.layer.removeAnimation(forKey: key)
+            refreshButton.tintColor = .label
         }
     }
 
@@ -358,26 +326,7 @@ final class ClipboardPanelView: UIView {
     }
 
     private func updateFilterAppearance() {
-        let pairs: [(UIButton, Filter)] = [
-            (allButton, .all),
-            (pinnedButton, .pinned),
-            (imagesButton, .images),
-        ]
-        let isDark = traitCollection.userInterfaceStyle == .dark
-        for (button, itemFilter) in pairs {
-            let selected = filter == itemFilter
-            button.backgroundColor = selected ? KeyboardPalette.key : .clear
-            button.setTitleColor(selected ? accentColor : .secondaryLabel, for: .normal)
-            button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .medium)
-            if selected {
-                button.layer.shadowColor = UIColor.black.cgColor
-                button.layer.shadowOpacity = isDark ? 0.20 : 0.08
-                button.layer.shadowRadius = 1.5
-                button.layer.shadowOffset = CGSize(width: 0, height: 1)
-            } else {
-                button.layer.shadowOpacity = 0
-            }
-        }
+        filterControl.setAccentColor(accentColor)
     }
 
     private func updateActionAppearance() {
@@ -393,7 +342,7 @@ final class ClipboardPanelView: UIView {
         let ghostFill = KeyboardPalette.gridCell
         refreshButton.restingBackgroundColor = ghostFill
         refreshButton.pressedBackgroundColor = KeyboardPalette.topBarPressed
-        refreshButton.tintColor = .label
+        refreshButton.tintColor = (isSyncing && UIAccessibility.isReduceMotionEnabled) ? accentColor : .label
 
         closeButton.restingBackgroundColor = ghostFill
         closeButton.pressedBackgroundColor = KeyboardPalette.topBarPressed
@@ -491,31 +440,6 @@ extension ClipboardPanelView: UICollectionViewDataSource, UICollectionViewDelega
     }
 }
 
-private final class PanelActionButton: UIButton {
-    var restingBackgroundColor: UIColor = .clear {
-        didSet {
-            if !isHighlighted {
-                backgroundColor = restingBackgroundColor
-            }
-        }
-    }
-    var pressedBackgroundColor: UIColor = .clear
-
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        let dx = max(0, (44 - bounds.width) / 2)
-        let dy = max(0, (44 - bounds.height) / 2)
-        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
-    }
-
-    override var isHighlighted: Bool {
-        didSet {
-            guard isHighlighted != oldValue else { return }
-            backgroundColor = isHighlighted ? pressedBackgroundColor : restingBackgroundColor
-            transform = isHighlighted ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
-        }
-    }
-}
-
 private final class ClipboardRowCell: UICollectionViewCell {
     static let reuseID = "ClipboardRowCell"
 
@@ -527,7 +451,6 @@ private final class ClipboardRowCell: UICollectionViewCell {
     }()
 
     private let card = UIView()
-    private let pinStripe = UIView()
     private let thumbView = UIImageView()
     private let titleLabel = UILabel()
     private let deviceIcon = UIImageView()
@@ -554,16 +477,10 @@ private final class ClipboardRowCell: UICollectionViewCell {
         card.backgroundColor = KeyboardPalette.key
         card.layer.cornerRadius = 11
         card.layer.cornerCurve = .continuous
-        card.layer.borderWidth = 0.5
         card.layer.shadowColor = UIColor.black.cgColor
-        card.layer.shadowRadius = 2
+        card.layer.shadowRadius = 1.5
         card.layer.shadowOffset = CGSize(width: 0, height: 1)
         contentView.addSubview(card)
-
-        pinStripe.translatesAutoresizingMaskIntoConstraints = false
-        pinStripe.layer.cornerRadius = 1.5
-        pinStripe.isHidden = true
-        card.addSubview(pinStripe)
 
         thumbView.translatesAutoresizingMaskIntoConstraints = false
         thumbView.contentMode = .scaleAspectFill
@@ -635,11 +552,6 @@ private final class ClipboardRowCell: UICollectionViewCell {
             card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2.5),
             card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2.5),
 
-            pinStripe.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 4),
-            pinStripe.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
-            pinStripe.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
-            pinStripe.widthAnchor.constraint(equalToConstant: 3),
-
             thumbView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
             thumbView.centerYAnchor.constraint(equalTo: card.centerYAnchor),
             thumbWidthConstraint,
@@ -655,7 +567,7 @@ private final class ClipboardRowCell: UICollectionViewCell {
 
             thumbLeadingSpacing,
             titleTrailingToCard,
-            titleLabel.topAnchor.constraint(equalTo: card.topAnchor, constant: 7),
+            titleLabel.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
 
             deviceIcon.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             deviceIcon.centerYAnchor.constraint(equalTo: metaLabel.centerYAnchor),
@@ -663,8 +575,8 @@ private final class ClipboardRowCell: UICollectionViewCell {
             deviceIcon.heightAnchor.constraint(equalToConstant: 11),
 
             metaLabel.leadingAnchor.constraint(equalTo: deviceIcon.trailingAnchor, constant: 4),
-            metaLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3.5),
-            metaLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -7),
+            metaLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            metaLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
 
             pinBadge.leadingAnchor.constraint(greaterThanOrEqualTo: metaLabel.trailingAnchor, constant: 6),
             pinBadgeTrailingConstraint,
@@ -691,7 +603,9 @@ private final class ClipboardRowCell: UICollectionViewCell {
         didSet {
             guard isHighlighted != oldValue else { return }
             card.alpha = isHighlighted ? 0.78 : 1
-            card.transform = isHighlighted ? CGAffineTransform(scaleX: 0.985, y: 0.985) : .identity
+            if !UIAccessibility.isReduceMotionEnabled {
+                card.transform = isHighlighted ? CGAffineTransform(scaleX: 0.985, y: 0.985) : .identity
+            }
         }
     }
 
@@ -704,16 +618,21 @@ private final class ClipboardRowCell: UICollectionViewCell {
         currentItemID = item.id
         let isDark = traitCollection.userInterfaceStyle == .dark
         card.backgroundColor = KeyboardPalette.key
-        card.layer.borderColor = UIColor.separator.withAlphaComponent(isDark ? 0.30 : 0.18).cgColor
-        card.layer.shadowOpacity = isDark ? 0.18 : 0.06
+        // 单一层级声明：浅色靠轻阴影，深色靠亮度台阶与极细描边，不叠画 border + shadow。
+        if isDark {
+            card.layer.borderWidth = 0.5
+            card.layer.borderColor = UIColor.white.withAlphaComponent(0.08).cgColor
+            card.layer.shadowOpacity = 0
+        } else {
+            card.layer.borderWidth = 0
+            card.layer.shadowOpacity = 0.08
+        }
         thumbView.layer.borderColor = UIColor.separator.withAlphaComponent(0.22).cgColor
 
-        pinStripe.isHidden = !item.isPinned
-        pinStripe.backgroundColor = accentColor
         pinBadge.isHidden = !item.isPinned
-        pinBadge.tintColor = accentColor
+        pinBadge.tintColor = .systemOrange
         pinBadgeWidthConstraint.constant = item.isPinned ? 10 : 0
-        pinBadgeTrailingConstraint.constant = item.isPinned ? -4 : 0
+        pinBadgeTrailingConstraint.constant = item.isPinned ? -5 : 0
 
         titleLabel.text = item.previewText
 

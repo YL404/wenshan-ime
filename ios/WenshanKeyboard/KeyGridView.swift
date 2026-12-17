@@ -83,7 +83,7 @@ final class KeyGridView: UIView {
     }
 
     struct DynamicKeyState: Equatable {
-        var shiftTitle: String
+        var shiftSymbolName: String
         var shiftActive: Bool
         var modeTitle: String
         var modeSubTitle: String
@@ -236,8 +236,8 @@ final class KeyGridView: UIView {
             }
             switch currentLayer.slots[i].spec.identifier {
             case "key_shift":
-                currentLayer.slots[i].spec.title = state.shiftTitle
-                currentLayer.slots[i].view.setTitle(state.shiftTitle)
+                currentLayer.slots[i].spec.systemImageName = state.shiftSymbolName
+                currentLayer.slots[i].view.setSystemImage(state.shiftSymbolName)
                 currentLayer.slots[i].view.setActive(state.shiftActive)
             case "key_mode":
                 currentLayer.slots[i].spec.title = state.modeTitle
@@ -302,7 +302,7 @@ final class KeyGridView: UIView {
                 let cap = KeyCapView(
                     spec: spec,
                     font: font(for: spec.fontKind),
-                    subFontSize: max(9, round(metrics.keyFontSize * 0.42)),
+                    subFontSize: max(10, round(metrics.keyFontSize * 0.44)),
                     cornerRadius: metrics.keyCornerRadius)
                 cap.onAccessibilityActivate = { [weak self] in
                     guard let self else { return }
@@ -937,15 +937,18 @@ private final class KeyCapView: UIView {
 
     private let isFunctionKey: Bool
     private let isMultiline: Bool
+    private let symbolPointSize: CGFloat
     private let titleLabel = UILabel()
     private var subLabel: UILabel?
     private var iconView: UIImageView?
+    private var currentSymbolName: String?
     private var isPressed = false
     private var isActive = false
 
     init(spec: KeySpec, font: UIFont, subFontSize: CGFloat, cornerRadius: CGFloat) {
         self.isFunctionKey = spec.isFunctionKey
         self.isMultiline = spec.multiline
+        self.symbolPointSize = max(17, font.pointSize - 3)
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         layer.cornerRadius = cornerRadius
@@ -960,12 +963,12 @@ private final class KeyCapView: UIView {
         accessibilityHint = spec.accessibilityHint
 
         if let imageName = spec.systemImageName {
-            let symbol = UIImage.SymbolConfiguration(pointSize: font.pointSize, weight: .regular)
-            let imageView = UIImageView(image: UIImage(systemName: imageName, withConfiguration: symbol))
+            let imageView = UIImageView()
             imageView.tintColor = .label
             imageView.contentMode = .center
             addSubview(imageView)
             iconView = imageView
+            setSystemImage(imageName)
         } else {
             titleLabel.text = spec.title
             titleLabel.font = font
@@ -980,8 +983,8 @@ private final class KeyCapView: UIView {
         if let sub = spec.pullDownText, !sub.isEmpty {
             let label = UILabel()
             label.text = sub
-            label.font = .systemFont(ofSize: subFontSize, weight: .regular)
-            label.textColor = UIColor.secondaryLabel.withAlphaComponent(0.78)
+            label.font = .systemFont(ofSize: subFontSize, weight: .medium)
+            label.textColor = KeyboardPalette.keySubLabel
             label.textAlignment = .right
             addSubview(label)
             subLabel = label
@@ -1002,7 +1005,7 @@ private final class KeyCapView: UIView {
                 cornerRadius: layer.cornerRadius
             ).cgPath
         }
-        let topOffset: CGFloat = (subLabel != nil && !isMultiline) ? 2.5 : 0
+        let topOffset: CGFloat = (subLabel != nil && !isMultiline) ? 3.5 : 0
         titleLabel.frame = CGRect(
             x: 2,
             y: topOffset,
@@ -1012,8 +1015,8 @@ private final class KeyCapView: UIView {
         if let subLabel {
             let size = subLabel.intrinsicContentSize
             subLabel.frame = CGRect(
-                x: max(2, bounds.width - size.width - 3),
-                y: 2,
+                x: max(2, bounds.width - size.width - 3.5),
+                y: 1.5,
                 width: size.width,
                 height: size.height)
         }
@@ -1026,6 +1029,13 @@ private final class KeyCapView: UIView {
 
     func setTitle(_ title: String) {
         titleLabel.text = title
+    }
+
+    func setSystemImage(_ name: String) {
+        guard let iconView, currentSymbolName != name else { return }
+        currentSymbolName = name
+        let symbol = UIImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .regular)
+        iconView.image = UIImage(systemName: name, withConfiguration: symbol)
     }
 
     func setSubTitle(_ text: String?) {
@@ -1066,7 +1076,7 @@ private final class KeyCapView: UIView {
         titleLabel.textColor = isActive ? .white : .label
         iconView?.tintColor = isActive ? .white : .label
         subLabel?.textColor = isActive
-            ? UIColor.white.withAlphaComponent(0.75)
-            : UIColor.secondaryLabel.withAlphaComponent(0.78)
+            ? UIColor.white.withAlphaComponent(0.80)
+            : KeyboardPalette.keySubLabel
     }
 }

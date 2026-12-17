@@ -165,9 +165,141 @@ enum KeyboardPalette {
             : UIColor(white: 1, alpha: 0.65)
     }
 
+    /// 键帽右上角下拉角标色：深浅模式下均保持清晰可读同时退后于主字母。
+    static let keySubLabel = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.label.withAlphaComponent(0.60)
+            : UIColor.secondaryLabel.withAlphaComponent(0.86)
+    }
+
     static var accent: UIColor {
         UIColor { traits in
             KeyboardSettings.accentColor(traits: traits)
+        }
+    }
+}
+
+/// 二级面板统一的顶栏操作键（支持圆形图标键或胶囊文字键），自带 44×44pt 隐形触控热区扩张。
+final class PanelIconButton: UIButton {
+    var restingBackgroundColor: UIColor = .clear {
+        didSet {
+            if !isHighlighted {
+                backgroundColor = restingBackgroundColor
+            }
+        }
+    }
+    var pressedBackgroundColor: UIColor = .clear
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let dx = max(0, (44 - bounds.width) / 2)
+        let dy = max(0, (44 - bounds.height) / 2)
+        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            guard isHighlighted != oldValue else { return }
+            backgroundColor = isHighlighted ? pressedBackgroundColor : restingBackgroundColor
+            if !UIAccessibility.isReduceMotionEnabled {
+                transform = isHighlighted ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
+            }
+        }
+    }
+}
+
+/// 候选展开、符号与剪贴板二级面板共用的分段切换槽：同心圆角（外 9pt / 内 7pt），0ms touch-down 切换。
+final class PanelSegmentedControl: UIView {
+    struct Segment {
+        let title: String
+        let accessibilityIdentifier: String
+    }
+
+    var onSelect: ((Int) -> Void)?
+    private(set) var selectedIndex: Int = 0
+    private(set) var buttons: [UIButton] = []
+
+    private let stack = UIStackView()
+    private var accentColor: UIColor = KeyboardPalette.accent
+
+    init(segments: [Segment]) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        backgroundColor = UIColor.tertiarySystemFill
+        layer.cornerRadius = 9
+        layer.cornerCurve = .continuous
+
+        stack.axis = .horizontal
+        stack.alignment = .fill
+        stack.distribution = .fillEqually
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        for (index, segment) in segments.enumerated() {
+            let button = UIButton(type: .custom)
+            button.setTitle(segment.title, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+            button.titleLabel?.adjustsFontSizeToFitWidth = true
+            button.titleLabel?.minimumScaleFactor = 0.85
+            button.layer.cornerRadius = 7
+            button.layer.cornerCurve = .continuous
+            button.accessibilityIdentifier = segment.accessibilityIdentifier
+            button.addAction(UIAction { [weak self] _ in
+                self?.select(index, notify: true)
+            }, for: .touchDown)
+            buttons.append(button)
+            stack.addArrangedSubview(button)
+        }
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            heightAnchor.constraint(equalToConstant: 32),
+        ])
+
+        updateAppearance()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: PanelSegmentedControl, _) in
+            self.updateAppearance()
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func select(_ index: Int, notify: Bool) {
+        guard buttons.indices.contains(index) else { return }
+        let changed = index != selectedIndex
+        selectedIndex = index
+        updateAppearance()
+        if notify && changed {
+            onSelect?(index)
+        }
+    }
+
+    func setAccentColor(_ color: UIColor) {
+        accentColor = color
+        updateAppearance()
+    }
+
+    func updateAppearance() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        for (index, button) in buttons.enumerated() {
+            let selected = index == selectedIndex
+            button.backgroundColor = selected ? KeyboardPalette.key : .clear
+            button.setTitleColor(selected ? accentColor : .secondaryLabel, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .medium)
+            button.accessibilityTraits = selected ? [.button, .selected] : [.button]
+            if selected && !isDark {
+                button.layer.shadowColor = UIColor.black.cgColor
+                button.layer.shadowOpacity = 0.08
+                button.layer.shadowRadius = 1.5
+                button.layer.shadowOffset = CGSize(width: 0, height: 1)
+            } else {
+                button.layer.shadowOpacity = 0
+            }
         }
     }
 }

@@ -156,6 +156,8 @@ final class KeyboardViewController: UIInputViewController {
     private func traitsDidChange() {
         candidateBar.setCandidateFont(currentCandidateFont())
         candidatePanel.setFont(currentCandidateFont())
+        candidatePanel.refreshAppearance()
+        symbolPanel.refreshAppearance()
         keyGrid.refreshAppearance()
         keyPreview.refreshAppearance()
         updateKeys()
@@ -760,8 +762,13 @@ final class KeyboardViewController: UIInputViewController {
         let chinese = model.mode == .chinese
         let fullWidth = model.fullWidth
         let widthState = fullWidth ? "全角标点" : "半角标点"
+        let shiftSymbolName: String = switch model.shift {
+        case .off: "shift"
+        case .once: "shift.fill"
+        case .locked: "capslock.fill"
+        }
         keyGrid.updateDynamicStates(.init(
-            shiftTitle: model.shift == .locked ? "⇪" : "⇧",
+            shiftSymbolName: shiftSymbolName,
             shiftActive: model.shift.isActive,
             modeTitle: chinese ? "中" : "英",
             modeSubTitle: fullWidth ? "全" : "半",

@@ -58,7 +58,12 @@ final class ToolbarBar: UIView {
     var onDismiss: (() -> Void)?
 
     private let brandLabel = UILabel()
+    private let statusPill = UIView()
     private let statusLabel = UILabel()
+    private var statusLeadingConstraint: NSLayoutConstraint!
+    private var statusTrailingConstraint: NSLayoutConstraint!
+    private var statusTopConstraint: NSLayoutConstraint!
+    private var statusBottomConstraint: NSLayoutConstraint!
     private lazy var clipboardButton = InstantToolbarButton(
         image: toolbarIcon("doc.on.clipboard", pointSize: 15),
         fireOnTouchDown: true
@@ -84,6 +89,12 @@ final class ToolbarBar: UIView {
         brandLabel.accessibilityIdentifier = "toolbar_brand"
         brandLabel.accessibilityLabel = "文山输入法"
 
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.backgroundColor = .clear
+        statusPill.layer.cornerRadius = 10
+        statusPill.layer.cornerCurve = .continuous
+        statusPill.isHidden = true
+
         statusLabel.font = .systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabel
         statusLabel.lineBreakMode = .byTruncatingTail
@@ -91,7 +102,7 @@ final class ToolbarBar: UIView {
         statusLabel.minimumScaleFactor = 0.8
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.accessibilityIdentifier = "toolbar_status"
-        statusLabel.isHidden = true
+        statusPill.addSubview(statusLabel)
 
         clipboardButton.accessibilityIdentifier = "toolbar_clipboard"
         clipboardButton.accessibilityLabel = "剪贴板历史"
@@ -100,9 +111,14 @@ final class ToolbarBar: UIView {
         dismissButton.accessibilityLabel = "收起键盘"
 
         addSubview(brandLabel)
-        addSubview(statusLabel)
+        addSubview(statusPill)
         addSubview(clipboardButton)
         addSubview(dismissButton)
+
+        statusLeadingConstraint = statusLabel.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 0)
+        statusTrailingConstraint = statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: 0)
+        statusTopConstraint = statusLabel.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 0)
+        statusBottomConstraint = statusLabel.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: 0)
 
         NSLayoutConstraint.activate([
             brandLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
@@ -118,9 +134,14 @@ final class ToolbarBar: UIView {
             clipboardButton.widthAnchor.constraint(equalToConstant: 40),
             clipboardButton.heightAnchor.constraint(equalToConstant: 36),
 
-            statusLabel.leadingAnchor.constraint(equalTo: brandLabel.trailingAnchor, constant: 10),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: clipboardButton.leadingAnchor, constant: -8),
-            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusPill.leadingAnchor.constraint(equalTo: brandLabel.trailingAnchor, constant: 8),
+            statusPill.trailingAnchor.constraint(lessThanOrEqualTo: clipboardButton.leadingAnchor, constant: -8),
+            statusPill.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            statusLeadingConstraint,
+            statusTrailingConstraint,
+            statusTopConstraint,
+            statusBottomConstraint,
         ])
     }
 
@@ -132,13 +153,29 @@ final class ToolbarBar: UIView {
         statusLabel.text = text
         if isError {
             statusLabel.textColor = .systemRed
+            statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+            statusPill.backgroundColor = UIColor.systemRed.withAlphaComponent(0.12)
+            setStatusPillPadding(horizontal: 8, vertical: 3)
         } else if isHighlight {
             statusLabel.textColor = KeyboardPalette.accent
+            statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+            statusPill.backgroundColor = KeyboardPalette.accent.withAlphaComponent(0.12)
+            setStatusPillPadding(horizontal: 8, vertical: 3)
         } else {
             statusLabel.textColor = .secondaryLabel
+            statusLabel.font = .systemFont(ofSize: 12, weight: .regular)
+            statusPill.backgroundColor = .clear
+            setStatusPillPadding(horizontal: 0, vertical: 0)
         }
         statusLabel.accessibilityHint = hint
-        statusLabel.isHidden = text == nil
+        statusPill.isHidden = text == nil
+    }
+
+    private func setStatusPillPadding(horizontal: CGFloat, vertical: CGFloat) {
+        statusLeadingConstraint.constant = horizontal
+        statusTrailingConstraint.constant = -horizontal
+        statusTopConstraint.constant = vertical
+        statusBottomConstraint.constant = -vertical
     }
 
     func setClipboardActive(_ active: Bool, accentColor: UIColor) {
@@ -175,6 +212,9 @@ final class CandidateBar: UIView {
         let fastDecelerating: Bool
     }
 
+    private let collectionContainer = UIView()
+    private let rightFadeMask = CAGradientLayer()
+    private var showsRightFade = false
     private let collectionView: CandidateCollectionView
     private let layout = CandidateStripLayout()
     private lazy var expandButton = InstantToolbarButton(
@@ -249,7 +289,15 @@ final class CandidateBar: UIView {
         dismissButton.accessibilityIdentifier = "key_dismiss"
         dismissButton.accessibilityLabel = "收起键盘"
 
-        addSubview(collectionView)
+        collectionContainer.translatesAutoresizingMaskIntoConstraints = false
+        collectionContainer.backgroundColor = .clear
+        rightFadeMask.colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+        rightFadeMask.startPoint = CGPoint(x: 0, y: 0.5)
+        rightFadeMask.endPoint = CGPoint(x: 1, y: 0.5)
+        rightFadeMask.actions = ["bounds": NSNull(), "position": NSNull(), "locations": NSNull()]
+        collectionContainer.addSubview(collectionView)
+
+        addSubview(collectionContainer)
         addSubview(emptyLabel)
         addSubview(expandButton)
         addSubview(dismissButton)
@@ -265,10 +313,15 @@ final class CandidateBar: UIView {
             expandButton.widthAnchor.constraint(equalToConstant: 44),
             expandButton.heightAnchor.constraint(equalToConstant: 36),
 
-            collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -6),
-            collectionView.topAnchor.constraint(equalTo: topAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            collectionContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            collectionContainer.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -4),
+            collectionContainer.topAnchor.constraint(equalTo: topAnchor),
+            collectionContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            collectionView.leadingAnchor.constraint(equalTo: collectionContainer.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: collectionContainer.trailingAnchor),
+            collectionView.topAnchor.constraint(equalTo: collectionContainer.topAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: collectionContainer.bottomAnchor),
 
             emptyLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: expandButton.leadingAnchor, constant: -8),
@@ -288,6 +341,7 @@ final class CandidateBar: UIView {
             laidOutSize = size
             layout.invalidateLayout()
         }
+        updateRightFadeMask()
     }
 
     func setCandidates(_ candidates: [String], hasMore: Bool = false, force: Bool = false) {
@@ -318,6 +372,7 @@ final class CandidateBar: UIView {
         if collectionView.contentOffset.x != 0 || collectionView.isDecelerating {
             collectionView.setContentOffset(.zero, animated: false)
         }
+        updateRightFadeMask()
     }
 
     func setCandidateFont(_ font: UIFont) {
@@ -352,7 +407,7 @@ final class CandidateBar: UIView {
             return hit
         }
         guard !collectionView.isHidden, collectionView.bounds.width > 0 else { return nil }
-        let maxX = collectionView.frame.maxX + 4
+        let maxX = collectionContainer.frame.maxX + 4
         guard point.x <= maxX else { return nil }
         let ptInCollection = convert(point, to: collectionView)
         if collectionView.bounds.contains(ptInCollection),
@@ -360,6 +415,30 @@ final class CandidateBar: UIView {
             return inner
         }
         return collectionView
+    }
+
+    /// 仅当右侧还有未滚出的候选词时启用 16pt 渐隐遮罩，消除关闭 edgeEffect 后的硬裁切。
+    private func updateRightFadeMask() {
+        let width = collectionContainer.bounds.width
+        let height = collectionContainer.bounds.height
+        guard width > 24, height > 0 else {
+            collectionContainer.layer.mask = nil
+            showsRightFade = false
+            return
+        }
+        let visibleRight = collectionView.contentOffset.x + width
+        let shouldFade = !candidates.isEmpty && (hasMoreCandidates || layout.totalWidth > visibleRight + 2)
+        if shouldFade {
+            let fadeStart = max(0, (width - 16) / width)
+            rightFadeMask.frame = collectionContainer.bounds
+            rightFadeMask.locations = [0, NSNumber(value: Double(fadeStart)), 1]
+            if collectionContainer.layer.mask !== rightFadeMask {
+                collectionContainer.layer.mask = rightFadeMask
+            }
+        } else if showsRightFade {
+            collectionContainer.layer.mask = nil
+        }
+        showsRightFade = shouldFade
     }
 
     private func measureWidth(for text: String, isFirst: Bool) -> CGFloat {
@@ -472,6 +551,7 @@ extension CandidateBar: UICollectionViewDataSource, UICollectionViewDelegate {
         lastScrollOffsetX = offsetX
         lastScrollUptime = now
         loadMoreIfNeeded()
+        updateRightFadeMask()
         if let tap = rescuableTap, abs(offsetX - tap.startOffsetX) >= 6 {
             rescuableTap = nil
         }
@@ -739,8 +819,7 @@ final class CandidatePanel: UIView {
     var onFilterChanged: (() -> Void)?
     var menuProvider: ((Int) -> UIMenu?)?
 
-    private let filterBar = UIStackView()
-    private var filterButtons: [UIButton] = []
+    private let filterControl: PanelSegmentedControl
     private var filterBarHeightConstraint: NSLayoutConstraint!
     private let grid = TextGridView(
         minColumns: 3,
@@ -754,28 +833,19 @@ final class CandidatePanel: UIView {
     private lazy var widthMeasurer = TextWidthMeasurer(font: currentFont)
 
     override init(frame: CGRect) {
+        self.filterControl = PanelSegmentedControl(
+            segments: Filter.allCases.map {
+                .init(title: $0.title, accessibilityIdentifier: "candidate_filter_\($0.rawValue)")
+            })
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
         accessibilityIdentifier = "candidate_panel"
         // 不画自己的底板：和字母页/数字页一样露出 UIInputView 的系统键盘材质。
         backgroundColor = .clear
 
-        filterBar.axis = .horizontal
-        filterBar.spacing = 6
-        filterBar.distribution = .fillEqually
-        filterBar.translatesAutoresizingMaskIntoConstraints = false
-        for filter in Filter.allCases {
-            let button = UIButton(type: .custom)
-            button.setTitle(filter.title, for: .normal)
-            button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-            button.layer.cornerRadius = 7
-            button.layer.cornerCurve = .continuous
-            button.accessibilityIdentifier = "candidate_filter_\(filter.rawValue)"
-            button.addAction(UIAction { [weak self] _ in
-                self?.selectFilter(filter)
-            }, for: .touchDown)
-            filterButtons.append(button)
-            filterBar.addArrangedSubview(button)
+        filterControl.onSelect = { [weak self] index in
+            guard let filter = Filter(rawValue: index) else { return }
+            self?.selectFilter(filter)
         }
 
         grid.style = makeStyle(font: currentFont)
@@ -794,21 +864,20 @@ final class CandidatePanel: UIView {
             return self.menuProvider?(self.visibleIndices[displayIndex])
         }
 
-        addSubview(filterBar)
+        addSubview(filterControl)
         addSubview(grid)
-        filterBarHeightConstraint = filterBar.heightAnchor.constraint(equalToConstant: 0)
+        filterBarHeightConstraint = filterControl.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
-            filterBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            filterBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            filterBar.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            filterControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            filterControl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            filterControl.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             filterBarHeightConstraint,
 
             grid.leadingAnchor.constraint(equalTo: leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: trailingAnchor),
-            grid.topAnchor.constraint(equalTo: filterBar.bottomAnchor, constant: 2),
+            grid.topAnchor.constraint(equalTo: filterControl.bottomAnchor, constant: 4),
             grid.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
-        updateFilterButtons()
     }
 
     required init?(coder: NSCoder) {
@@ -818,11 +887,12 @@ final class CandidatePanel: UIView {
     func setCandidates(_ candidates: [String]) {
         allItems = candidates
         activeFilter = .all
+        filterControl.select(0, notify: false)
         let hasSingle = candidates.contains { $0.count == 1 }
         let hasMulti = candidates.contains { $0.count > 1 }
         let showFilter = hasSingle && hasMulti
-        filterBar.isHidden = !showFilter
-        filterBarHeightConstraint.constant = showFilter ? 30 : 0
+        filterControl.isHidden = !showFilter
+        filterBarHeightConstraint.constant = showFilter ? 32 : 0
         applyFilter()
     }
 
@@ -834,6 +904,10 @@ final class CandidatePanel: UIView {
         grid.reloadStyles()
     }
 
+    func refreshAppearance() {
+        filterControl.setAccentColor(KeyboardPalette.accent)
+    }
+
     /// 统一处理面板内部与外缘（左右/底部 6pt）的触摸：筛选按钮精确优先、最近兜底，其余转给网格。
     func hitTarget(for point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden else { return nil }
@@ -841,8 +915,8 @@ final class CandidatePanel: UIView {
             x: -10, y: -3,
             width: bounds.width + 20, height: bounds.height + 15)
         guard expanded.contains(point) else { return nil }
-        if !filterBar.isHidden, point.y <= filterBar.frame.maxY + 4,
-           let hit = nearestHitControl(in: filterButtons, to: point, maxDistance: 10) {
+        if !filterControl.isHidden, point.y <= filterControl.frame.maxY + 4,
+           let hit = nearestHitControl(in: filterControl.buttons, to: point, maxDistance: 10) {
             return hit
         }
         return grid.hitTarget(for: convert(point, to: grid), with: event)
@@ -856,7 +930,6 @@ final class CandidatePanel: UIView {
     }
 
     private func applyFilter() {
-        updateFilterButtons()
         visibleIndices = allItems.indices.filter { idx in
             switch activeFilter {
             case .all: return true
@@ -865,14 +938,6 @@ final class CandidatePanel: UIView {
             }
         }
         grid.setItems(visibleIndices.map { allItems[$0] })
-    }
-
-    private func updateFilterButtons() {
-        for (idx, button) in filterButtons.enumerated() {
-            let active = idx == activeFilter.rawValue
-            button.backgroundColor = active ? KeyboardPalette.key : KeyboardPalette.gridCell
-            button.setTitleColor(active ? KeyboardPalette.accent : .label, for: .normal)
-        }
     }
 
     private func makeStyle(font: UIFont) -> (Int, String) -> TextGridView.Style {

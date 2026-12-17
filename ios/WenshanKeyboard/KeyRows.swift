@@ -195,12 +195,13 @@ struct KeyLayoutBuilder {
                 makeLetterKey($0.element, pullDown: Self.bottomRowPullDowns[$0.offset])
             }
             let shiftKey = KeySpec(
-                title: "⇧",
+                title: "",
                 identifier: "key_shift",
                 accessibilityLabel: "大写",
                 action: .shift,
                 showsPreview: false,
                 isFunctionKey: true,
+                systemImageName: "shift",
                 widthRule: .fixed(sideWidth),
                 fontKind: .letter)
             var deleteKey = makeDeleteKey()
@@ -332,12 +333,13 @@ struct KeyLayoutBuilder {
 
     private func makeDeleteKey() -> KeySpec {
         KeySpec(
-            title: "⌫",
+            title: "",
             identifier: "key_delete",
             accessibilityLabel: "删除",
             action: .backspace,
             showsPreview: false,
             isFunctionKey: true,
+            systemImageName: "delete.left",
             widthRule: .equal,
             fontKind: .letter)
     }
