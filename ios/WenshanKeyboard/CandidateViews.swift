@@ -9,6 +9,8 @@ private final class InstantToolbarButton: UIButton {
             }
         }
     }
+    /// 显式外扩触控热区（由所属顶栏按贴边位置配置），让 point(inside:) 与 hitTarget 保持一致。
+    var hitOutsets = UIEdgeInsets(top: 12, left: 6, bottom: 6, right: 6)
 
     init(image: UIImage?, fireOnTouchDown: Bool, action: @escaping () -> Void) {
         super.init(frame: .zero)
@@ -27,9 +29,18 @@ private final class InstantToolbarButton: UIButton {
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        let dx = max(0, (44 - bounds.width) / 2)
-        let dy = max(0, (44 - bounds.height) / 2)
-        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
+        let minDx = max(0, (44 - bounds.width) / 2)
+        let minDy = max(0, (44 - bounds.height) / 2)
+        let left = max(hitOutsets.left, minDx)
+        let right = max(hitOutsets.right, minDx)
+        let top = max(hitOutsets.top, minDy)
+        let bottom = max(hitOutsets.bottom, minDy)
+        let hitRect = CGRect(
+            x: bounds.minX - left,
+            y: bounds.minY - top,
+            width: bounds.width + left + right,
+            height: bounds.height + top + bottom)
+        return hitRect.contains(point)
     }
 
     override var isHighlighted: Bool {
@@ -104,9 +115,12 @@ final class ToolbarBar: UIView {
         statusLabel.accessibilityIdentifier = "toolbar_status"
         statusPill.addSubview(statusLabel)
 
+        clipboardButton.hitOutsets = UIEdgeInsets(top: 12, left: 8, bottom: 6, right: 4)
         clipboardButton.accessibilityIdentifier = "toolbar_clipboard"
         clipboardButton.accessibilityLabel = "剪贴板历史"
 
+        // 右缘和顶缘直达键盘外边界，消除右上角死区并保证 .touchUpInside 稳定触发。
+        dismissButton.hitOutsets = UIEdgeInsets(top: 12, left: 6, bottom: 6, right: 14)
         dismissButton.accessibilityIdentifier = "toolbar_dismiss"
         dismissButton.accessibilityLabel = "收起键盘"
 
@@ -190,7 +204,12 @@ final class ToolbarBar: UIView {
         guard point.x >= -10, point.x <= bounds.width + 10,
               point.y >= -10, point.y <= bounds.height + 2
         else { return nil }
-        return nearestHitControl(in: [clipboardButton, dismissButton], to: point, maxDistance: 10)
+        return nearestHitControl(
+            in: [clipboardButton, dismissButton],
+            to: point,
+            with: event,
+            maxDistance: 18,
+            requirePointInside: true)
     }
 }
 
@@ -283,9 +302,11 @@ final class CandidateBar: UIView {
         emptyLabel.accessibilityIdentifier = "candidate_empty"
         emptyLabel.isHidden = true
 
+        expandButton.hitOutsets = UIEdgeInsets(top: 12, left: 4, bottom: 6, right: 4)
         expandButton.accessibilityIdentifier = "candidate_expand"
         expandButton.accessibilityLabel = "展开全部候选"
 
+        dismissButton.hitOutsets = UIEdgeInsets(top: 12, left: 6, bottom: 6, right: 14)
         dismissButton.accessibilityIdentifier = "key_dismiss"
         dismissButton.accessibilityLabel = "收起键盘"
 
@@ -403,7 +424,12 @@ final class CandidateBar: UIView {
               point.y >= -10, point.y <= bounds.height + 2
         else { return nil }
         let buttons: [UIView] = (expandButton.isEnabled ? [expandButton] : []) + [dismissButton]
-        if let hit = nearestHitControl(in: buttons, to: point, maxDistance: 9) {
+        if let hit = nearestHitControl(
+            in: buttons,
+            to: point,
+            with: event,
+            maxDistance: 18,
+            requirePointInside: true) {
             return hit
         }
         guard !collectionView.isHidden, collectionView.bounds.width > 0 else { return nil }

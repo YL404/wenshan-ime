@@ -189,11 +189,22 @@ final class PanelIconButton: UIButton {
         }
     }
     var pressedBackgroundColor: UIColor = .clear
+    /// 外扩触控热区，确保容器 hitTarget 派发给本按钮的点同样通过 UIControl 的 touchUpInside 判定。
+    var hitOutsets = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        let dx = max(0, (44 - bounds.width) / 2)
-        let dy = max(0, (44 - bounds.height) / 2)
-        return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
+        let minDx = max(0, (44 - bounds.width) / 2)
+        let minDy = max(0, (44 - bounds.height) / 2)
+        let left = max(hitOutsets.left, minDx)
+        let right = max(hitOutsets.right, minDx)
+        let top = max(hitOutsets.top, minDy)
+        let bottom = max(hitOutsets.bottom, minDy)
+        let hitRect = CGRect(
+            x: bounds.minX - left,
+            y: bounds.minY - top,
+            width: bounds.width + left + right,
+            height: bounds.height + top + bottom)
+        return hitRect.contains(point)
     }
 
     override var isHighlighted: Bool {
@@ -541,10 +552,14 @@ final class TextWidthMeasurer {
 
 extension UIView {
     /// 优先精确命中控件可视矩形，否则在 maxDistance 内归属到最近控件，消除按钮缝隙死区且不跨界互抢。
+    /// 当 requirePointInside 为 true 时，仅接受控件自身 point(inside:with:) 命中的候选，
+    /// 保证 hitTarget 与 UIControl 的 .touchUpInside 判定区域严格一致。
     func nearestHitControl(
         in controls: [UIView],
         to point: CGPoint,
-        maxDistance: CGFloat
+        with event: UIEvent? = nil,
+        maxDistance: CGFloat,
+        requirePointInside: Bool = false
     ) -> UIView? {
         var best: UIView?
         var bestDistSq = maxDistance * maxDistance
@@ -552,6 +567,10 @@ extension UIView {
             let rect = control.convert(control.bounds, to: self)
             if rect.contains(point) {
                 return control
+            }
+            if requirePointInside {
+                let localPoint = convert(point, to: control)
+                guard control.point(inside: localPoint, with: event) else { continue }
             }
             let clampedX = min(max(point.x, rect.minX), rect.maxX)
             let clampedY = min(max(point.y, rect.minY), rect.maxY)
