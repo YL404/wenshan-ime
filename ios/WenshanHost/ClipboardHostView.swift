@@ -18,6 +18,8 @@ private struct PreviewImagePayload: Identifiable {
 
 /// 宿主 App 内的跨端剪贴板历史管理页。
 struct ClipboardHostView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let service: IOSClipboardService
 
     @State private var searchText = ""
@@ -43,20 +45,36 @@ struct ClipboardHostView: View {
         }
     }
 
+    private var syncPresentation: SyncStatusPresentation {
+        SyncStatusPresentation(service.syncStatus)
+    }
+
+    private var isFiltered: Bool {
+        filter != .all || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var countCaption: String {
+        if isFiltered {
+            return "显示 \(filteredItems.count) / 共 \(service.items.count) 条，轻点条目复制"
+        }
+        return "共 \(service.items.count) 条，轻点条目复制"
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             List {
                 Section {
                     HStack(spacing: 10) {
-                        Circle()
-                            .fill(syncDotColor)
-                            .frame(width: 8, height: 8)
+                        Image(systemName: syncPresentation.symbolName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(syncPresentation.color)
+                            .frame(width: 24)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(service.syncStatus.label)
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(.primary)
-                            Text("共 \(service.items.count) 条 · 点击任意条目复制")
-                                .font(.caption2)
+                            Text(countCaption)
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -75,7 +93,7 @@ struct ClipboardHostView: View {
                 Section {
                     Picker("筛选", selection: $filter) {
                         ForEach(HostClipboardFilter.allCases) { option in
-                            Text(filterTitle(for: option)).tag(option)
+                            Text(option.rawValue).tag(option)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -85,15 +103,7 @@ struct ClipboardHostView: View {
 
                 if filteredItems.isEmpty {
                     Section {
-                        if !searchText.isEmpty {
-                            ContentUnavailableView.search(text: searchText)
-                        } else {
-                            ContentUnavailableView(
-                                filter == .pinned ? "暂无置顶记录" : (filter == .images ? "暂无图片记录" : "暂无剪贴板记录"),
-                                systemImage: filter == .images ? "photo.on.rectangle" : "doc.on.clipboard",
-                                description: Text("在 Mac 上复制或点击上方粘贴按钮存入的内容会自动经 iCloud 双向同步。")
-                            )
-                        }
+                        emptyStateView
                     }
                     .listRowBackground(Color.clear)
                 } else {
@@ -105,7 +115,10 @@ struct ClipboardHostView: View {
                                 onTap: { handleTap(item) },
                                 onPreviewImage: { handlePreview(item) },
                                 onTogglePin: { service.togglePin(item) },
-                                onDelete: { service.delete(item) }
+                                onDelete: {
+                                    service.delete(item)
+                                    showToast("已删除记录")
+                                }
                             )
                         }
                     }
@@ -114,17 +127,26 @@ struct ClipboardHostView: View {
             .listStyle(.insetGrouped)
 
             if let toastMessage {
-                Text(toastMessage)
+                Label(toastMessage, systemImage: "checkmark.circle.fill")
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(.black.opacity(0.82), in: Capsule())
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
+                    }
+                    .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
                     .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .top).combined(with: .opacity)
+                    )
             }
         }
-        .animation(.snappy(duration: 0.22), value: toastMessage)
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.22), value: toastMessage)
         .navigationTitle("剪贴板")
         .searchable(text: $searchText, prompt: "搜索内容、应用或来源设备")
         .refreshable {
@@ -190,25 +212,34 @@ struct ClipboardHostView: View {
         }
     }
 
-    private var syncDotColor: Color {
-        switch service.syncStatus {
-        case .synced, .idle: return .green
-        case .syncing: return .blue
-        case .unavailable: return .orange
-        case .error: return .red
-        }
-    }
-
-    private func filterTitle(for option: HostClipboardFilter) -> String {
-        switch option {
-        case .all:
-            return "全部 (\(service.items.count))"
-        case .pinned:
-            let count = service.items.filter(\.isPinned).count
-            return count > 0 ? "置顶 (\(count))" : "置顶"
-        case .images:
-            let count = service.items.filter { $0.kind == .image }.count
-            return count > 0 ? "图片 (\(count))" : "图片"
+    @ViewBuilder
+    private var emptyStateView: some View {
+        if !searchText.isEmpty {
+            ContentUnavailableView.search(text: searchText)
+        } else if filter == .pinned {
+            ContentUnavailableView {
+                Label("暂无置顶记录", systemImage: "pin")
+            } description: {
+                Text("向右轻扫或长按任意剪贴板记录即可置顶，置顶内容不会被自动清理。")
+            } actions: {
+                Button("查看全部") { filter = .all }
+                    .buttonStyle(.bordered)
+            }
+        } else if filter == .images {
+            ContentUnavailableView {
+                Label("暂无图片记录", systemImage: "photo.on.rectangle")
+            } description: {
+                Text("在 Mac 或 iPhone 上复制图片，或点上方粘贴按钮存入即可跨端同步。")
+            } actions: {
+                Button("查看全部") { filter = .all }
+                    .buttonStyle(.bordered)
+            }
+        } else {
+            ContentUnavailableView(
+                "暂无剪贴板记录",
+                systemImage: "doc.on.clipboard",
+                description: Text("在 Mac 上复制或点击上方粘贴按钮存入的内容会自动经 iCloud 双向同步。")
+            )
         }
     }
 
@@ -293,7 +324,7 @@ private struct ClipboardHostRow: View {
                         }
                         Spacer()
                         Text(item.createdAt, style: .relative)
-                            .font(.caption2)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -343,13 +374,13 @@ private struct ClipboardHostRow: View {
                 .resizable()
                 .scaledToFill()
                 .frame(width: 56, height: 56)
-                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 9)
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
                 }
         } else {
-            RoundedRectangle(cornerRadius: 9)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(.quaternary)
                 .frame(width: 56, height: 56)
                 .overlay {
