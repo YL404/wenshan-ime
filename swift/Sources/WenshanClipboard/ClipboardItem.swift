@@ -69,14 +69,11 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
-    /// 简洁的来源与大小摘要。
+    /// 简洁的来源摘要（图片分辨率已在 previewText 展示，此处不重复）。
     public var metadataSummary: String {
         var parts: [String] = []
         if !sourceDevice.isEmpty { parts.append(sourceDevice) }
         if let app = sourceApp, !app.isEmpty { parts.append(app) }
-        if kind == .image, let w = imageWidth, let h = imageHeight {
-            parts.append("\(w)×\(h)")
-        }
         return parts.joined(separator: " · ")
     }
 
@@ -105,7 +102,11 @@ public enum ClipboardSyncStatus: Equatable, Sendable {
         case .syncing:
             return "正在同步…"
         case .synced(let date):
+            if abs(Date().timeIntervalSince(date)) < 45 {
+                return "已同步 · 刚刚"
+            }
             let formatter = RelativeDateTimeFormatter()
+            formatter.locale = Locale(identifier: "zh_Hans")
             formatter.unitsStyle = .short
             return "已同步 · \(formatter.localizedString(for: date, relativeTo: Date()))"
         case .unavailable(let reason):

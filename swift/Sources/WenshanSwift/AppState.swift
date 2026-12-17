@@ -189,10 +189,10 @@ final class AppState {
         }
         candidates.hide()
         Log.shared.write("activate mode=\(session.currentMode)")
-        // 英文模式下切回来要能看见状态，否则就像「打不出中文」。
+        // 英文模式下切回来要能看见状态，否则就像「打不出中文」；剪贴板窗口在前台时不遮挡。
         if dictError != nil {
             showHUD("词表缺失")
-        } else if session.currentMode == .english {
+        } else if session.currentMode == .english && !ClipboardHistoryWindowController.shared.isVisible {
             showHUD("英")
         }
     }

@@ -170,18 +170,22 @@ final class CandidateWindow {
         hasNext: Bool
     ) {
         let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        // 浅色外观压一层明亮半透白玻璃配深字；深色外观压一层半透黑玻璃配浅字，
-        // 在纯白文档和深色终端上都有稳定对比度。
-        glass.tintColor = isDark
-            ? NSColor.black.withAlphaComponent(0.36)
-            : NSColor.white.withAlphaComponent(0.72)
+        // 浅色外观直接用系统 .regular 液态玻璃（保留折射通透感与边缘高光，避免高不透明白 tint 糊成死白块）；
+        // 深色外观用 .clear + 轻度压暗，保持烟熏玻璃质感与白字对比度。
+        if isDark {
+            glass.style = .clear
+            glass.tintColor = NSColor.black.withAlphaComponent(0.36)
+        } else {
+            glass.style = .regular
+            glass.tintColor = nil
+        }
 
         let normalTextColor = isDark
             ? NSColor.white.withAlphaComponent(0.95)
-            : NSColor.black.withAlphaComponent(0.88)
+            : NSColor.labelColor
         let normalLabelColor = isDark
             ? NSColor.white.withAlphaComponent(0.72)
-            : NSColor.black.withAlphaComponent(0.55)
+            : NSColor.secondaryLabelColor
         let normalShadow: NSShadow? = isDark ? lightTextShadow : nil
         let navTintColor = normalLabelColor
 
