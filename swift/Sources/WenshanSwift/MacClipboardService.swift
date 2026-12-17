@@ -138,6 +138,11 @@ final class MacClipboardService {
         return image
     }
 
+    func fullImage(for item: ClipboardItem) async -> NSImage? {
+        guard let data = await manager.loadFullImageData(for: item.id) else { return nil }
+        return NSImage(data: data)
+    }
+
     /// 把指定历史条目写回系统剪贴板（文字即时写，图片按需从本地或 CloudKit 加载原图）。
     func copyToPasteboard(_ item: ClipboardItem) async -> Bool {
         await manager.markSelfWrite(for: item)
