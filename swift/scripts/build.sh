@@ -72,7 +72,7 @@ if [ "${ADHOC:-0}" != "1" ] && [ -n "${DEVELOPMENT_TEAM:-}" ] && command -v xcod
 
 	rm -rf "$app"
 	cp -R macos/build/DerivedData/Build/Products/Release/Wenshan.app "$app"
-	echo "已生成（正式签名 + CloudKit: $CLOUDKIT_CONTAINER_ID）: $app"
+	echo "已生成（正式签名 + CloudKit: ${CLOUDKIT_CONTAINER_ID}）: $app"
 	exit 0
 fi
 
