@@ -4,10 +4,8 @@ import WenshanCore
 /// 候选窗是一个「永远不会成为焦点」的浮动面板：NSPanel 带
 /// .nonactivatingPanel，所以点它不会抢走当前 App 的焦点。
 ///
-/// 外观：面板底是 .clear 样式的液态玻璃（NSGlassEffectView），每个候选是一个
-/// 独立的圆角色块，选中的那个是一块强调色 tint 的玻璃。文字统一用白色，序号
-/// 和箭头用半透明白；玻璃再压一层 30% 的黑，文字再带一点阴影，白字落在白色
-/// 页面上也有对比度。
+/// 外观：面板底是 .clear 样式的液态玻璃（NSGlassEffectView），随系统浅/深外观切换
+/// 明亮或烟熏玻璃基底与对应文字色；每个候选是独立圆角色块，选中项用系统强调色玻璃。
 /// 同一个面板也用来显示模式提示（中文/英文/全角/半角）。
 @MainActor
 final class CandidateWindow {
@@ -20,30 +18,35 @@ final class CandidateWindow {
     private let glass: NSGlassEffectView
     private let content: NSView
     private let selectionGlass: NSGlassEffectView
+    private let prevHint: NSImageView
     private let moreHint: NSImageView
     private var chips: [Chip] = []
 
-    private let font = NSFont.systemFont(ofSize: 14)
-    private let labelFont = NSFont.systemFont(ofSize: 10)
+    private let font = NSFont.systemFont(ofSize: 14, weight: .regular)
+    private let selectedFont = NSFont.systemFont(ofSize: 14, weight: .medium)
+    private let hudFont = NSFont.systemFont(ofSize: 14, weight: .medium)
+    private let labelFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
     private var shown = false
     private var isHUD = false
 
-    private let candPadX = 5.0  // 色块内左右留白
-    private let candPadY = 3.0  // 色块内上下留白
+    private let candPadX = 6.0  // 色块内左右留白
+    private let hudPadX = 10.0  // 模式提示内左右留白
+    private let candPadY = 3.5  // 色块内上下留白
     private let candGap = 2.0  // 候选之间的间隔
     private let candOuter = 6.0  // 面板四周留白
-    private let chipRadius = 5.0  // 候选色块圆角
+    private let chipRadius = 6.0  // 候选色块圆角
     /// 面板圆角取色块圆角加四周留白，内外圆角同心，液态玻璃的边缘才和色块平行。
     private var candRadius: Double { chipRadius + candOuter }
-    private let candLabelSlot = 11.0  // 序号固定槽位
-    private let candLabelGap = 4.0  // 序号与候选之间的间隔
+    private let candLabelSlot = 10.0  // 序号固定槽位
+    private let candLabelGap = 3.0  // 序号与候选之间的间隔
+    private let navGap = 4.0  // 翻页箭头与候选色块间隔
     private let maxChips = 9
 
-    /// 文字阴影只求在白底上多一层轮廓，颜色和模糊都压得很轻。
-    private let textShadow: NSShadow = {
+    /// 深色文字基底不加阴影；浅色文字在玻璃/强调色上只加极轻的轮廓阴影。
+    private let lightTextShadow: NSShadow = {
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.30)
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
         shadow.shadowBlurRadius = 1.5
         return shadow
     }()
@@ -61,15 +64,22 @@ final class CandidateWindow {
         selection.style = .clear
         selection.cornerRadius = chipRadius
         selection.isHidden = true
+
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        let prev = NSImageView(frame: .zero)
+        prev.image = NSImage(
+            systemSymbolName: "chevron.left", accessibilityDescription: "还有上一页")
+        prev.symbolConfiguration = symbolConfig
         let hint = NSImageView(frame: .zero)
         hint.image = NSImage(
             systemSymbolName: "chevron.right", accessibilityDescription: "还有下一页")
-        hint.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        hint.contentTintColor = NSColor.white.withAlphaComponent(0.6)
+        hint.symbolConfiguration = symbolConfig
+
         self.panel = panel
         self.glass = glass
         self.content = content
         self.selectionGlass = selection
+        self.prevHint = prev
         self.moreHint = hint
 
         panel.level = .popUpMenu
@@ -84,15 +94,15 @@ final class CandidateWindow {
         panel.hidesOnDeactivate = false
 
         glass.style = .clear
-        // .clear 几乎全透，白字落到白色页面上就没了。压一层 30% 的黑兜底，
-        // 深浅背景都能看清，玻璃仍保持透明。
-        glass.tintColor = NSColor.black.withAlphaComponent(0.3)
         glass.cornerRadius = candRadius
         glass.contentView = content
         panel.contentView = glass
 
         // 选中玻璃放在所有文字下面，随选中的候选移动；未选中时不显示。
         content.addSubview(selection)
+
+        prev.isHidden = true
+        content.addSubview(prev)
 
         for _ in 0..<maxChips {
             // 序号、候选两个文字视图的尺寸都等于实测文字大小，这样才能真正居中。
@@ -107,23 +117,22 @@ final class CandidateWindow {
             chips.append(Chip(label: label, text: text))
         }
 
-        // 「还有下一页」箭头是一个独立的图标视图，放在候选条右端，不占候选槽。
+        // 翻页箭头是独立图标视图，放在候选条两端，不占候选槽。
         hint.isHidden = true
         content.addSubview(hint)
     }
 
-    /// 显示候选列表，第 1 个填强调色。hasNext 为真时在右端画一个箭头，
-    /// 表示还有下一页；末页不画。
-    func show(_ cands: [Candidate], caret: NSRect, hasNext: Bool) {
+    /// 显示候选列表，第 1 个填强调色。hasPrev / hasNext 为真时在两端画翻页箭头。
+    func show(_ cands: [Candidate], caret: NSRect, hasPrev: Bool = false, hasNext: Bool) {
         isHUD = false
-        let items = cands.enumerated().map { (label: "\($0.offset + 1).", text: $0.element.text) }
-        layout(items: items, selected: 0, caret: caret, hasNext: hasNext)
+        let items = cands.enumerated().map { (label: "\($0.offset + 1)", text: $0.element.text) }
+        layout(items: items, selected: 0, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
     }
 
     /// 显示一小段模式提示。
     func showText(_ text: String, caret: NSRect) {
         isHUD = true
-        layout(items: [(label: "", text: text)], selected: -1, caret: caret, hasNext: false)
+        layout(items: [(label: "", text: text)], selected: -1, caret: caret, hasPrev: false, hasNext: false)
     }
 
     func hide() {
@@ -139,23 +148,61 @@ final class CandidateWindow {
     }
 
     private func layout(
-        items: [(label: String, text: String)], selected: Int, caret: NSRect, hasNext: Bool
+        items: [(label: String, text: String)],
+        selected: Int,
+        caret: NSRect,
+        hasPrev: Bool,
+        hasNext: Bool
     ) {
-        // 选中色块用的系统强调色是 CGColor，要在面板当前的外观下取值，
+        // 选中色块和文字颜色要在面板当前系统外观下取值，
         // 所以整段布局放在这个外观里做。
         panel.effectiveAppearance.performAsCurrentDrawingAppearance {
-            layoutInAppearance(items: items, selected: selected, caret: caret, hasNext: hasNext)
+            layoutInAppearance(
+                items: items, selected: selected, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
         }
     }
 
     private func layoutInAppearance(
-        items: [(label: String, text: String)], selected: Int, caret: NSRect, hasNext: Bool
+        items: [(label: String, text: String)],
+        selected: Int,
+        caret: NSRect,
+        hasPrev: Bool,
+        hasNext: Bool
     ) {
-        let dimText = NSColor.white
-        let labelDim = NSColor.white.withAlphaComponent(0.6)
+        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        // 浅色外观压一层明亮半透白玻璃配深字；深色外观压一层半透黑玻璃配浅字，
+        // 在纯白文档和深色终端上都有稳定对比度。
+        glass.tintColor = isDark
+            ? NSColor.black.withAlphaComponent(0.36)
+            : NSColor.white.withAlphaComponent(0.72)
+
+        let normalTextColor = isDark
+            ? NSColor.white.withAlphaComponent(0.95)
+            : NSColor.black.withAlphaComponent(0.88)
+        let normalLabelColor = isDark
+            ? NSColor.white.withAlphaComponent(0.72)
+            : NSColor.black.withAlphaComponent(0.55)
+        let normalShadow: NSShadow? = isDark ? lightTextShadow : nil
+        let navTintColor = normalLabelColor
+
+        prevHint.contentTintColor = navTintColor
+        moreHint.contentTintColor = navTintColor
+
         var x = candOuter
         var maxH = 0.0
         selectionGlass.isHidden = true
+
+        // 左侧「还有上一页」箭头。
+        let prevSize = prevHint.intrinsicContentSize
+        let showPrev = hasPrev && prevSize.width > 0 && prevSize.height > 0
+        if showPrev {
+            prevHint.isHidden = false
+            x += ceil(prevSize.width) + navGap
+        } else {
+            prevHint.isHidden = true
+        }
+
+        let padX = isHUD ? hudPadX : candPadX
         for i in 0..<maxChips {
             let chip = chips[i]
             guard i < items.count else {
@@ -166,26 +213,30 @@ final class CandidateWindow {
             chip.text.isHidden = false
 
             let item = items[i]
+            let isSelected = i == selected
             let hasLabel = !item.label.isEmpty
             chip.label.isHidden = !hasLabel
 
-            setText(chip.text, item.text, font: font, color: dimText)
-            var size = (item.text as NSString).size(withAttributes: [.font: font])
+            let textFont = isHUD ? hudFont : (isSelected ? selectedFont : font)
+            let textColor = isSelected ? NSColor.alternateSelectedControlTextColor : normalTextColor
+            let textShadow: NSShadow? = isSelected ? lightTextShadow : normalShadow
+
+            setText(chip.text, item.text, font: textFont, color: textColor, shadow: textShadow)
+            var size = (item.text as NSString).size(withAttributes: [.font: textFont])
             if !(size.width > 0) || !(size.height > 0) {
                 // 量不出来就退回按字数估，绝不把 NaN 传给 setFrame。
                 size = NSSize(width: Double(item.text.count) * 14 * 0.9, height: 14 * 1.3)
             }
 
             // 序号单独量高度，然后在固定槽位里垂直居中；槽宽不随数字变化。
-            var labelHeight = 10.0 * 1.3
+            var labelHeight = 10.5 * 1.3
             if hasLabel {
-                setText(chip.label, item.label, font: labelFont, color: labelDim)
+                let labelColor = isSelected
+                    ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.86)
+                    : normalLabelColor
+                setText(chip.label, item.label, font: labelFont, color: labelColor, shadow: textShadow)
                 let ls = (item.label as NSString).size(withAttributes: [.font: labelFont])
                 if ls.height > 0 { labelHeight = ceil(ls.height) }
-            }
-
-            if i == selected {
-                setSelected(chip, hasLabel: hasLabel)
             }
 
             // 色块 = 序号槽 + 间距 + 正文 + 两侧内边距；两个文字视图的尺寸
@@ -193,15 +244,16 @@ final class CandidateWindow {
             let tw = ceil(size.width) + 2
             let th = ceil(size.height)
             let innerH = max(th, labelHeight)
-            var w = tw + 2 * candPadX
+            var w = tw + 2 * padX
             if hasLabel { w += candLabelSlot + candLabelGap }
             let h = innerH + 2 * candPadY
             let xr = x.rounded()
-            var textX = xr + candPadX
+            var textX = xr + padX
             let chipFrame = NSRect(x: xr, y: candOuter, width: w, height: h)
-            if i == selected {
+            if isSelected {
                 selectionGlass.frame = chipFrame
-                selectionGlass.tintColor = NSColor.selectedContentBackgroundColor.withAlphaComponent(0.8)
+                selectionGlass.tintColor = NSColor.selectedContentBackgroundColor
+                    .withAlphaComponent(isDark ? 0.84 : 0.92)
                 selectionGlass.isHidden = false
             }
             if hasLabel {
@@ -221,15 +273,23 @@ final class CandidateWindow {
             maxH = max(maxH, h)
         }
 
+        if showPrev {
+            let pw = ceil(prevSize.width)
+            let ph = ceil(prevSize.height)
+            prevHint.frame = NSRect(
+                x: candOuter, y: candOuter + ((maxH - ph) / 2).rounded(), width: pw, height: ph)
+        }
+
         // 「还有下一页」箭头单独一个视图，接在最后一个候选右侧。
         let hintSize = moreHint.intrinsicContentSize
         if hasNext, hintSize.width > 0, hintSize.height > 0 {
             moreHint.isHidden = false
             let hw = ceil(hintSize.width)
             let hh = ceil(hintSize.height)
+            let hx = (x - candGap + navGap).rounded()
             moreHint.frame = NSRect(
-                x: x.rounded(), y: candOuter + ((maxH - hh) / 2).rounded(), width: hw, height: hh)
-            x += hw + candGap
+                x: hx, y: candOuter + ((maxH - hh) / 2).rounded(), width: hw, height: hh)
+            x = hx + hw + candGap
         } else {
             moreHint.isHidden = true
         }
@@ -261,25 +321,25 @@ final class CandidateWindow {
         }
     }
 
-    /// 选中项的文字换成白色。选中玻璃的 tint 在布局时按同一个强调色设置。
-    private func setSelected(_ chip: Chip, hasLabel: Bool) {
-        let text = NSColor.alternateSelectedControlTextColor
-        setText(chip.text, chip.text.stringValue, font: font, color: text)
-        if hasLabel { setText(chip.label, chip.label.stringValue, font: labelFont, color: text) }
-    }
-
-    /// 用属性文本设置文字；颜色和字体都走这一处，阴影不会在切选中态时丢掉。
-    private func setText(_ field: NSTextField, _ string: String, font: NSFont, color: NSColor) {
+    /// 用属性文本设置文字；颜色、字体和阴影都走这一处，不会在切选中态或外观时漏掉。
+    private func setText(
+        _ field: NSTextField,
+        _ string: String,
+        font: NSFont,
+        color: NSColor,
+        shadow: NSShadow?
+    ) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = field.alignment
-        field.attributedStringValue = NSAttributedString(
-            string: string,
-            attributes: [
-                .font: font,
-                .foregroundColor: color,
-                .paragraphStyle: paragraph,
-                .shadow: textShadow,
-            ])
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: paragraph,
+        ]
+        if let shadow {
+            attrs[.shadow] = shadow
+        }
+        field.attributedStringValue = NSAttributedString(string: string, attributes: attrs)
     }
 
     /// 返回包含指定点的屏幕的可用区域（已扣掉菜单栏和 Dock）。
