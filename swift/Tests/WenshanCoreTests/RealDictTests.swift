@@ -129,6 +129,27 @@ final class RealDictTests: XCTestCase {
                     "期望中文 \(expected) 保持首位，实际: \(candidateTexts(s.candidates))")
             }
 
+            // 打 ios 时过滤掉当前系统字体无法渲染的生僻扩展区字符（如 𦁶 U+26076），
+            // 同时保留系统可渲染的扩展区字（如 𰻝）。
+            let eIOS = Engine(dict: d)
+            eIOS.setEnglishDict(eng)
+            let sIOS = Session(eng: eIOS)
+            typeKeys(sIOS, "ios")
+            let iosTexts = candidateTexts(sIOS.candidates)
+            XCTAssertEqual(iosTexts.first, "iOS")
+            XCTAssertFalse(
+                iosTexts.contains("\u{26076}"),
+                "ios 首页不应出现无法渲染的缺字 𦁶，实际: \(iosTexts)")
+            XCTAssertTrue(
+                iosTexts.allSatisfy { GlyphSupport.canRender($0) },
+                "ios 首页候选应全部可渲染，实际: \(iosTexts)")
+
+            let eBiang = Engine(dict: d)
+            typeKeys(eBiang, "bd")
+            XCTAssertTrue(
+                eBiang.allCandidates().contains { $0.text == "\u{30EDD}" },
+                "系统可渲染的扩展区汉字 𰻝 应保留")
+
             // antigravity：没打全与打错都能在首页出候选，选过一次后 5 键 antig 直接首位。
             let eAnti = Engine(dict: d)
             eAnti.setEnglishDict(eng)

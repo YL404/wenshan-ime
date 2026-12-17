@@ -469,6 +469,9 @@ extension Dict {
         if !admits(best, limit, adjusted + maxFreqBoost + (canBeClassifier ? classifierBoost : 0), codeLen) {
             return best
         }
+        guard GlyphSupport.canRenderUTF8(raw, off, len) else {
+            return best
+        }
         let text = decode(raw, off, len)
         let digitBonus: Int64 = (canBeClassifier && classifiers.contains(text))
             ? classifierBoost : 0
@@ -505,6 +508,10 @@ extension Dict {
                     let codeStr = decode(raw, codeOff, codeLen)
                     let textOff = blobStart + Int(readU32(raw, r + 4))
                     let textLen = Int(raw[r + 13])
+                    guard GlyphSupport.canRenderUTF8(raw, textOff, textLen) else {
+                        i += 1
+                        continue
+                    }
                     let text = decode(raw, textOff, textLen)
                     let digitBonus: Int64 = (afterDigit && classifiers.contains(text))
                         ? classifierBoost : 0
@@ -566,7 +573,10 @@ extension Dict {
         while i < n {
             guard codeEquals(raw, i, code) else { break }
             if !isAuxEntry(raw, i) {
-                return (weight(raw, i), true)
+                let (off, len) = textRange(raw, i)
+                if GlyphSupport.canRenderUTF8(raw, off, len) {
+                    return (weight(raw, i), true)
+                }
             }
             i += 1
         }
@@ -605,7 +615,9 @@ extension Dict {
                 guard codeEquals(raw, i, p) else { break }
                 if !isAuxEntry(raw, i) {
                     let (off, len) = textRange(raw, i)
-                    out.append(AltText(text: decode(raw, off, len), weight: weight(raw, i)))
+                    if GlyphSupport.canRenderUTF8(raw, off, len) {
+                        out.append(AltText(text: decode(raw, off, len), weight: weight(raw, i)))
+                    }
                 }
                 i += 1
             }
