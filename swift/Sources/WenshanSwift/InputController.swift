@@ -40,10 +40,14 @@ final class InputController: IMKInputController {
         }
     }
 
-    /// 订阅按下和修饰键变化：后者用来识别 Shift 轻点。
+    /// 订阅按键、修饰键变化和鼠标按下：后两者用来准确识别 Shift 轻点，
+    /// 避免 Shift+点击多选或 Shift+组合键松开时误切中英。鼠标事件只观察不消费。
     override func recognizedEvents(_ sender: Any!) -> Int {
         (1 << NSEvent.EventType.keyDown.rawValue)
             | (1 << NSEvent.EventType.flagsChanged.rawValue)
+            | (1 << NSEvent.EventType.leftMouseDown.rawValue)
+            | (1 << NSEvent.EventType.rightMouseDown.rawValue)
+            | (1 << NSEvent.EventType.otherMouseDown.rawValue)
     }
 
     /// 挂载到系统输入法菜单栏的菜单项，不额外占菜单栏图标位。

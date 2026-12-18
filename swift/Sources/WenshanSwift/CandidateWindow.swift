@@ -305,7 +305,7 @@ final class CandidateWindow {
         // 光标下方放不下就翻到上方。「放不下」按光标所在屏幕的可用区域算：
         // Dock 在底部或副屏不从 0 开始时，和 0 比会判成放得下，再被下面的
         // 边界修正推回来盖住正在输入的那一行。
-        let screen = screenFrame(at: NSPoint(x: caret.minX, y: caret.minY))
+        let screen = screenFrame(for: caret)
         var top = caret.minY - 4
         if top - height < (screen?.minY ?? 0) {
             top = caret.minY + caret.height + height + 4
@@ -346,13 +346,25 @@ final class CandidateWindow {
         field.attributedStringValue = NSAttributedString(string: string, attributes: attrs)
     }
 
-    /// 返回包含指定点的屏幕的可用区域（已扣掉菜单栏和 Dock）。
+    /// 返回包含光标所在屏幕的可用区域（已扣掉菜单栏和 Dock）。
     /// 不能直接用 mainScreen：多屏时它可能是另一块屏。
-    private func screenFrame(at point: NSPoint) -> NSRect? {
-        for screen in NSScreen.screens where screen.frame.contains(point) {
+    private func screenFrame(for caret: NSRect) -> NSRect? {
+        let origin = NSPoint(x: caret.minX, y: caret.minY)
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(origin) }) {
             return screen.visibleFrame
         }
-        return nil
+        if let screen = NSScreen.screens.first(where: { $0.frame.intersects(caret) }) {
+            return screen.visibleFrame
+        }
+        return NSScreen.screens.min(by: {
+            distanceSquared(origin, to: $0.frame) < distanceSquared(origin, to: $1.frame)
+        })?.visibleFrame
+    }
+
+    private func distanceSquared(_ p: NSPoint, to rect: NSRect) -> Double {
+        let dx = max(rect.minX - p.x, 0, p.x - rect.maxX)
+        let dy = max(rect.minY - p.y, 0, p.y - rect.maxY)
+        return dx * dx + dy * dy
     }
 }
 

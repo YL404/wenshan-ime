@@ -21,9 +21,16 @@ final class AppState {
     var caret = NSRect.zero
     var caretValid = false
 
-    // 用来区分「按住 Shift 打大写」和「轻点 Shift 切中英」。
+    // 用来区分「按住 Shift 打大写/组合键/鼠标多选」和「轻点 Shift 切中英」。
     var shiftDown = false
     var shiftUsed = false
+    var shiftKeyCode: UInt16 = 0
+    var shiftDownTime: TimeInterval = 0
+
+    private static let nonShiftModifiers: NSEvent.ModifierFlags = [
+        .command, .control, .option, .function,
+    ]
+    private static let shiftTapMaxDuration: TimeInterval = 0.4
 
     var hudToken = 0
 
@@ -90,6 +97,10 @@ final class AppState {
     func handle(_ event: NSEvent, client: any IMKTextInput) -> Bool {
         let type = event.type
         let mods = event.modifierFlags
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            if shiftDown { shiftUsed = true }
+            return false
+        }
         if debugKeys {
             Log.shared.write(
                 "key type=\(type.rawValue) code=\(event.keyCode) mods=\(mods.rawValue) "
@@ -97,7 +108,7 @@ final class AppState {
         }
 
         if type == .flagsChanged {
-            handleFlags(mods, keyCode: event.keyCode)
+            handleFlags(mods, keyCode: event.keyCode, timestamp: event.timestamp)
             return false
         }
         if type != .keyDown { return false }
@@ -182,18 +193,16 @@ final class AppState {
         // 以磁盘为准重新读，免得下次写盘把旧内容写回去。
         session.reloadIfChangedOnDisk()
         caretValid = false
-        shiftDown = false
-        shiftUsed = false
+        resetShiftState()
         if let client = sender as? any IMKTextInput {
             retainClient(client)
         }
         candidates.hide()
         Log.shared.write("activate mode=\(session.currentMode)")
-        // 英文模式下切回来要能看见状态，否则就像「打不出中文」；剪贴板窗口在前台时不遮挡。
-        if dictError != nil {
+        // 仅在词表缺失等异常态提示；窗口/文件夹焦点切换也会频繁触发 activate，
+        // 不再在英文态下自动弹「英」打扰用户。
+        if dictError != nil && !ClipboardHistoryWindowController.shared.isVisible {
             showHUD("词表缺失")
-        } else if session.currentMode == .english && !ClipboardHistoryWindowController.shared.isVisible {
-            showHUD("英")
         }
     }
 
@@ -283,6 +292,7 @@ final class AppState {
             insertText(client, res.text)
         }
         caretValid = false
+        resetShiftState()
         if let client {
             clearMarked(client)
         }
@@ -314,17 +324,40 @@ final class AppState {
 
     // MARK: - Shift / 模式提示
 
-    /// 处理 Shift 按下/松开。只有按下期间没打过别的键才算轻点。
-    func handleFlags(_ mods: NSEvent.ModifierFlags, keyCode: UInt16) {
-        guard keyCode == keyLeftShift || keyCode == keyRightShift else { return }
+    func resetShiftState() {
+        shiftDown = false
+        shiftUsed = false
+        shiftKeyCode = 0
+        shiftDownTime = 0
+    }
+
+    /// 处理修饰键变化。只有单独按下并短时间内松开同一侧 Shift、期间未按其他键/修饰键/鼠标才算轻点。
+    func handleFlags(_ mods: NSEvent.ModifierFlags, keyCode: UInt16, timestamp: TimeInterval) {
+        let hasOtherMod = !mods.intersection(Self.nonShiftModifiers).isEmpty
+        let isShiftKey = keyCode == keyLeftShift || keyCode == keyRightShift
+        if !isShiftKey {
+            if shiftDown { shiftUsed = true }
+            return
+        }
         let down = mods.contains(.shift)
-        if down && !shiftDown {
-            shiftDown = true
-            // 和 Cmd/Ctrl/Option 一起按的 Shift 不算轻点。
-            shiftUsed = mods.contains(.command) || mods.contains(.control) || mods.contains(.option)
-        } else if !down && shiftDown {
-            shiftDown = false
-            if !shiftUsed { toggleMode() }
+        if down {
+            if !shiftDown {
+                shiftDown = true
+                shiftKeyCode = keyCode
+                shiftDownTime = timestamp
+                shiftUsed = hasOtherMod || NSEvent.pressedMouseButtons != 0
+            } else if keyCode != shiftKeyCode || hasOtherMod {
+                shiftUsed = true
+            }
+        } else if shiftDown {
+            let elapsed = timestamp - shiftDownTime
+            let shouldToggle = !shiftUsed
+                && !hasOtherMod
+                && NSEvent.pressedMouseButtons == 0
+                && elapsed >= 0
+                && elapsed <= Self.shiftTapMaxDuration
+            resetShiftState()
+            if shouldToggle { toggleMode() }
         }
     }
 
@@ -371,12 +404,22 @@ final class AppState {
 
     func mouseCaret() -> NSRect {
         let p = NSEvent.mouseLocation
-        return NSRect(x: p.x, y: p.y - 24, width: 2, height: 16)
+        // 把下移后的锚点留在鼠标所在屏幕内，避免鼠标贴近底边时掉到下方副屏。
+        let minY = NSScreen.screens.first(where: { $0.frame.contains(p) })?.frame.minY
+            ?? -Double.infinity
+        return NSRect(x: p.x, y: max(p.y - 24, minY), width: 2, height: 16)
     }
 
     func validCaret(_ rect: NSRect) -> Bool {
-        rect.width > 0 && rect.height > 0 && rect.height < 200
-            && rect.minX > -10000 && rect.minY > -10000
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0, rect.height < 200
+        else { return false }
+        // 非文本客户端常返回主屏原点 (0, 0, w, h)，多屏时会把提示弹到另一块屏角落。
+        if abs(rect.minX) < 1 && abs(rect.minY) < 1 { return false }
+        return NSScreen.screens.contains {
+            $0.frame.contains(rect.origin) || $0.frame.intersects(rect)
+        }
     }
 
     /// 取光标前一个字符，用来判断中英文之间要不要补空格。
