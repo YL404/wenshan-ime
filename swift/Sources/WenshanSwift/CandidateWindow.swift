@@ -4,11 +4,25 @@ import WenshanCore
 /// 候选窗是一个「永远不会成为焦点」的浮动面板：NSPanel 带
 /// .nonactivatingPanel，所以点它不会抢走当前 App 的焦点。
 ///
-/// 外观：面板底是 .clear 样式的液态玻璃（NSGlassEffectView），随系统浅/深外观切换
-/// 明亮或烟熏玻璃基底与对应文字色；每个候选是独立圆角色块，选中项用系统强调色玻璃。
-/// 同一个面板也用来显示模式提示（中文/英文/全角/半角）。
+/// 外观：面板底是液态玻璃（NSGlassEffectView），按当前配色方案与系统浅/深外观切换
+/// 玻璃基底、文字色与高亮色块；字体跟随外观设置。
+/// 同一个面板也用来显示模式提示（中文/英文/全角/半角）与外观桌面预览。
 @MainActor
 final class CandidateWindow {
+    private enum DisplayMode {
+        case hidden
+        case candidates
+        case hud
+        case preview
+    }
+
+    private struct PreviewState {
+        let items: [(label: String, text: String)]
+        let caret: NSRect
+        let hasPrev: Bool
+        let hasNext: Bool
+    }
+
     private struct Chip {
         let label: NSTextField
         let text: NSTextField
@@ -22,12 +36,9 @@ final class CandidateWindow {
     private let moreHint: NSImageView
     private var chips: [Chip] = []
 
-    private let font = NSFont.systemFont(ofSize: 14, weight: .regular)
-    private let selectedFont = NSFont.systemFont(ofSize: 14, weight: .medium)
-    private let hudFont = NSFont.systemFont(ofSize: 14, weight: .medium)
     private let labelFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-    private var shown = false
-    private var isHUD = false
+    private var displayMode: DisplayMode = .hidden
+    private var previewState: PreviewState?
 
     private let candPadX = 6.0  // 色块内左右留白
     private let hudPadX = 10.0  // 模式提示内左右留白
@@ -110,7 +121,7 @@ final class CandidateWindow {
             label.isHidden = true
             content.addSubview(label)
 
-            let text = makeField(font: font, alignment: .left)
+            let text = makeField(font: AppearanceSettings.shared.regularFont, alignment: .left)
             text.isHidden = true
             content.addSubview(text)
 
@@ -122,29 +133,57 @@ final class CandidateWindow {
         content.addSubview(hint)
     }
 
-    /// 显示候选列表，第 1 个填强调色。hasPrev / hasNext 为真时在两端画翻页箭头。
+    /// 显示候选列表，第 1 个填高亮色。hasPrev / hasNext 为真时在两端画翻页箭头。
     func show(_ cands: [Candidate], caret: NSRect, hasPrev: Bool = false, hasNext: Bool) {
-        isHUD = false
+        displayMode = .candidates
+        previewState = nil
         let items = cands.enumerated().map { (label: "\($0.offset + 1)", text: $0.element.text) }
         layout(items: items, selected: 0, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
     }
 
     /// 显示一小段模式提示。
     func showText(_ text: String, caret: NSRect) {
-        isHUD = true
+        displayMode = .hud
+        previewState = nil
         layout(items: [(label: "", text: text)], selected: -1, caret: caret, hasPrev: false, hasNext: false)
     }
 
-    func hide() {
-        guard shown else { return }
-        panel.orderOut(nil)
-        shown = false
-        isHUD = false
+    /// 外观设置窗口触发的桌面真实玻璃预览。
+    func showPreview(_ texts: [String], caret: NSRect, hasPrev: Bool = false, hasNext: Bool = true) {
+        let items = texts.enumerated().map { (label: "\($0.offset + 1)", text: $0.element) }
+        displayMode = .preview
+        previewState = PreviewState(items: items, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
+        layout(items: items, selected: 0, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
     }
 
-    /// 只收模式提示；候选列表正显示时不动它。
+    /// 正在显示桌面预览时，用最新字体与配色实时重排。
+    @discardableResult
+    func refreshPreviewIfVisible() -> Bool {
+        guard displayMode == .preview, let state = previewState else { return false }
+        layout(
+            items: state.items,
+            selected: 0,
+            caret: state.caret,
+            hasPrev: state.hasPrev,
+            hasNext: state.hasNext)
+        return true
+    }
+
+    func hide() {
+        guard displayMode != .hidden else { return }
+        panel.orderOut(nil)
+        displayMode = .hidden
+        previewState = nil
+    }
+
+    /// 只收模式提示；候选列表或预览正显示时不动它。
     func hideHUD() {
-        if isHUD { hide() }
+        if displayMode == .hud { hide() }
+    }
+
+    /// 只收桌面预览；用户已开始真正打字时不动候选列表。
+    func hidePreview() {
+        if displayMode == .preview { hide() }
     }
 
     private func layout(
@@ -170,23 +209,19 @@ final class CandidateWindow {
         hasNext: Bool
     ) {
         let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        // 浅色外观直接用系统 .regular 液态玻璃（保留折射通透感与边缘高光，避免高不透明白 tint 糊成死白块）；
-        // 深色外观用 .clear + 轻度压暗，保持烟熏玻璃质感与白字对比度。
-        if isDark {
-            glass.style = .clear
-            glass.tintColor = NSColor.black.withAlphaComponent(0.36)
-        } else {
-            glass.style = .regular
-            glass.tintColor = nil
-        }
+        let settings = AppearanceSettings.shared
+        let palette = settings.palette(isDark: isDark)
+        let regularFont = settings.regularFont
+        let selectedFont = settings.selectedFont
+        let isHUD = displayMode == .hud
 
-        let normalTextColor = isDark
-            ? NSColor.white.withAlphaComponent(0.95)
-            : NSColor.labelColor
-        let normalLabelColor = isDark
-            ? NSColor.white.withAlphaComponent(0.72)
-            : NSColor.secondaryLabelColor
-        let normalShadow: NSShadow? = isDark ? lightTextShadow : nil
+        glass.style = palette.panelGlassStyle
+        glass.tintColor = palette.panelTintColor
+
+        let normalTextColor = palette.normalTextColor
+        let normalLabelColor = palette.normalLabelColor
+        let normalShadow: NSShadow? = palette.normalTextShadow ? lightTextShadow : nil
+        let selectedShadow: NSShadow? = palette.selectedTextShadow ? lightTextShadow : nil
         let navTintColor = normalLabelColor
 
         prevHint.contentTintColor = navTintColor
@@ -221,9 +256,9 @@ final class CandidateWindow {
             let hasLabel = !item.label.isEmpty
             chip.label.isHidden = !hasLabel
 
-            let textFont = isHUD ? hudFont : (isSelected ? selectedFont : font)
-            let textColor = isSelected ? NSColor.alternateSelectedControlTextColor : normalTextColor
-            let textShadow: NSShadow? = isSelected ? lightTextShadow : normalShadow
+            let textFont = (isHUD || isSelected) ? selectedFont : regularFont
+            let textColor = isSelected ? palette.selectedTextColor : normalTextColor
+            let textShadow: NSShadow? = isSelected ? selectedShadow : normalShadow
 
             setText(chip.text, item.text, font: textFont, color: textColor, shadow: textShadow)
             var size = (item.text as NSString).size(withAttributes: [.font: textFont])
@@ -235,9 +270,7 @@ final class CandidateWindow {
             // 序号单独量高度，然后在固定槽位里垂直居中；槽宽不随数字变化。
             var labelHeight = 10.5 * 1.3
             if hasLabel {
-                let labelColor = isSelected
-                    ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.86)
-                    : normalLabelColor
+                let labelColor = isSelected ? palette.selectedLabelColor : normalLabelColor
                 setText(chip.label, item.label, font: labelFont, color: labelColor, shadow: textShadow)
                 let ls = (item.label as NSString).size(withAttributes: [.font: labelFont])
                 if ls.height > 0 { labelHeight = ceil(ls.height) }
@@ -256,8 +289,7 @@ final class CandidateWindow {
             let chipFrame = NSRect(x: xr, y: candOuter, width: w, height: h)
             if isSelected {
                 selectionGlass.frame = chipFrame
-                selectionGlass.tintColor = NSColor.selectedContentBackgroundColor
-                    .withAlphaComponent(isDark ? 0.84 : 0.92)
+                selectionGlass.tintColor = palette.selectionTintColor
                 selectionGlass.isHidden = false
             }
             if hasLabel {
@@ -319,9 +351,8 @@ final class CandidateWindow {
             if point.y - height < screen.minY { point.y = screen.minY + height }
         }
         panel.setFrameTopLeftPoint(point)
-        if !shown {
+        if !panel.isVisible {
             panel.orderFrontRegardless()
-            shown = true
         }
     }
 

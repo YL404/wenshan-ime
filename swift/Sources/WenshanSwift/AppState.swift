@@ -33,6 +33,7 @@ final class AppState {
     private static let shiftTapMaxDuration: TimeInterval = 0.4
 
     var hudToken = 0
+    var previewToken = 0
 
     private init() {
         var dict: Dict?
@@ -82,6 +83,9 @@ final class AppState {
                 guard let self, let client = self.currentClient else { return "" }
                 return self.textBefore(client)
             }
+        }
+        AppearanceSettings.shared.onChange = { [weak self] in
+            self?.refreshAppearancePreviewIfVisible()
         }
     }
 
@@ -393,6 +397,54 @@ final class AppState {
             try? await Task.sleep(for: .seconds(0.9))
             guard let self, self.hudToken == token else { return }
             self.candidates.hideHUD()
+        }
+    }
+
+    /// 在设置窗口附近弹出真实玻璃候选窗，供用户直接对比桌面背景上的字体与配色效果。
+    func showAppearancePreview(anchorFrame: NSRect?) {
+        let caret: NSRect
+        if let frame = anchorFrame {
+            // 优先放到设置窗口上方，留出空间避免遮挡配色与字体列表。
+            let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) })?.visibleFrame
+                ?? NSScreen.main?.visibleFrame
+            let anchorX = frame.minX + 24
+            let anchorY: CGFloat
+            if let screen, frame.maxY + 56 <= screen.maxY {
+                anchorY = frame.maxY + 48
+            } else {
+                anchorY = frame.minY - 8
+            }
+            caret = NSRect(x: anchorX, y: anchorY, width: 2, height: 18)
+        } else {
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+            caret = NSRect(x: screen.midX - 150, y: screen.midY, width: 2, height: 18)
+        }
+        candidates.showPreview(
+            ["文山", "文化", "文字", "文章", "文案"],
+            caret: caret,
+            hasPrev: false,
+            hasNext: true)
+        schedulePreviewAutoHide()
+    }
+
+    func refreshAppearancePreviewIfVisible() {
+        if candidates.refreshPreviewIfVisible() {
+            schedulePreviewAutoHide()
+        }
+    }
+
+    func hideAppearancePreview() {
+        previewToken += 1
+        candidates.hidePreview()
+    }
+
+    private func schedulePreviewAutoHide() {
+        previewToken += 1
+        let token = previewToken
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4.0))
+            guard let self, self.previewToken == token else { return }
+            self.candidates.hidePreview()
         }
     }
 

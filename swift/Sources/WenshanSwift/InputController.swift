@@ -80,6 +80,16 @@ final class InputController: IMKInputController {
             )
             statusItem.isEnabled = false
             menu.addItem(statusItem)
+
+            menu.addItem(.separator())
+
+            let appearanceItem = NSMenuItem(
+                title: "外观设置…",
+                action: #selector(openAppearanceSettings(_:)),
+                keyEquivalent: ""
+            )
+            appearanceItem.target = controller.value
+            menu.addItem(appearanceItem)
             return UnsafeBox(value: menu)
         }.value
     }
@@ -93,6 +103,12 @@ final class InputController: IMKInputController {
     @objc func syncClipboardNow(_ sender: Any?) {
         MainActor.assumeIsolated {
             MacClipboardService.shared.syncNow()
+        }
+    }
+
+    @objc func openAppearanceSettings(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            AppearanceSettingsWindowController.shared.show()
         }
     }
 }
