@@ -48,7 +48,6 @@ final class AppearanceSettingsWindowController {
     static let shared = AppearanceSettingsWindowController()
 
     private var panel: NSPanel?
-    private var windowObservers: [NSObjectProtocol] = []
     private var keyMonitor: Any?
     private let fontStore = FontCatalogStore()
 
@@ -63,7 +62,6 @@ final class AppearanceSettingsWindowController {
     }
 
     func close() {
-        AppState.shared.hideAppearancePreview()
         panel?.orderOut(nil)
     }
 
@@ -88,10 +86,7 @@ final class AppearanceSettingsWindowController {
 
         let rootView = AppearanceSettingsView(
             settings: AppearanceSettings.shared,
-            fontStore: fontStore,
-            onPreviewOnDesktop: { [weak created] in
-                AppState.shared.showAppearancePreview(anchorFrame: created?.frame)
-            }
+            fontStore: fontStore
         )
 
         let effectView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 488, height: 640))
@@ -110,17 +105,6 @@ final class AppearanceSettingsWindowController {
             hostingView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
         ])
         created.contentView = effectView
-
-        let center = NotificationCenter.default
-        windowObservers.append(center.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: created,
-            queue: .main
-        ) { _ in
-            MainActor.assumeIsolated {
-                AppState.shared.hideAppearancePreview()
-            }
-        })
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak created] event in
             let keyCode = event.keyCode
@@ -147,7 +131,6 @@ final class AppearanceSettingsWindowController {
 private struct AppearanceSettingsView: View {
     let settings: AppearanceSettings
     let fontStore: FontCatalogStore
-    let onPreviewOnDesktop: () -> Void
 
     @Environment(\.colorScheme) private var environmentColorScheme
     @State private var searchText = ""
@@ -194,10 +177,6 @@ private struct AppearanceSettingsView: View {
         return rows
     }
 
-    private var resolvedPalette: CandidatePalette {
-        resolvePalette(for: settings.colorScheme, isDark: isDark)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             previewSection
@@ -232,25 +211,18 @@ private struct AppearanceSettingsView: View {
 
     private var previewSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
                 Text("候选窗预览")
                     .font(.headline)
                 Spacer()
-                Button {
-                    onPreviewOnDesktop()
-                } label: {
-                    Label("桌面试看", systemImage: "macwindow")
-                        .font(.subheadline)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("在窗口上方弹出真实液态玻璃候选条，直观对比当前桌面背景效果")
+                Text(isDark ? "深色外观" : "浅色外观")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             CandidatePreviewStage(
-                palette: resolvedPalette,
-                regularFont: settings.regularFont,
-                selectedFont: settings.selectedFont,
+                fontFamilyName: settings.fontFamilyName,
+                colorScheme: settings.colorScheme,
                 isDark: isDark
             )
         }
@@ -418,18 +390,9 @@ private struct AppearanceSettingsView: View {
 // MARK: - 预览画布
 
 private struct CandidatePreviewStage: View {
-    let palette: CandidatePalette
-    let regularFont: NSFont
-    let selectedFont: NSFont
+    let fontFamilyName: String?
+    let colorScheme: CandidateColorScheme
     let isDark: Bool
-
-    private static let sampleItems: [(index: String, text: String)] = [
-        ("1", "文山"),
-        ("2", "文化"),
-        ("3", "文字"),
-        ("4", "文章"),
-        ("5", "文案"),
-    ]
 
     var body: some View {
         ZStack {
@@ -438,11 +401,11 @@ private struct CandidatePreviewStage: View {
                     LinearGradient(
                         colors: isDark
                             ? [
-                                Color(red: 0.14, green: 0.16, blue: 0.21),
-                                Color(red: 0.09, green: 0.10, blue: 0.13),
+                                Color(red: 0.14, green: 0.17, blue: 0.23),
+                                Color(red: 0.09, green: 0.10, blue: 0.14),
                             ]
                             : [
-                                Color(red: 0.88, green: 0.91, blue: 0.95),
+                                Color(red: 0.87, green: 0.90, blue: 0.95),
                                 Color(red: 0.93, green: 0.91, blue: 0.88),
                             ],
                         startPoint: .topLeading,
@@ -454,56 +417,65 @@ private struct CandidatePreviewStage: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
 
-            HStack(spacing: 2) {
-                ForEach(Self.sampleItems, id: \.index) { item in
-                    let isSelected = item.index == "1"
-                    HStack(spacing: 3) {
-                        Text(item.index)
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(
-                                Color(nsColor: isSelected ? palette.selectedLabelColor : palette.normalLabelColor)
-                            )
-                            .frame(width: 10, alignment: .center)
-
-                        Text(item.text)
-                            .font(Font(isSelected ? selectedFont : regularFont))
-                            .foregroundStyle(
-                                Color(nsColor: isSelected ? palette.selectedTextColor : palette.normalTextColor)
-                            )
-                    }
-                    .shadow(
-                        color: (isSelected ? palette.selectedTextShadow : palette.normalTextShadow)
-                            ? Color.black.opacity(0.30)
-                            : Color.clear,
-                        radius: 1.2,
-                        x: 0,
-                        y: 0.5
-                    )
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isSelected ? Color(nsColor: palette.selectionTintColor) : Color.clear)
-                    )
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: palette.normalLabelColor))
-                    .padding(.leading, 2)
-            }
-            .padding(6)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(nsColor: palette.previewSurfaceColor))
+            LiveCandidateStripView(
+                fontFamilyName: fontFamilyName,
+                colorScheme: colorScheme,
+                isDark: isDark
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(isDark ? 0.16 : 0.65), lineWidth: 0.8)
-            )
-            .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.12), radius: 8, y: 3)
         }
-        .frame(height: 76)
+        .frame(height: 78)
+    }
+}
+
+/// 直接复用真实候选窗的 CandidateStripView（NSGlassEffectView + NSTextField），
+/// 确保预览区与打字时弹出的液态玻璃候选条完全一致。
+private struct LiveCandidateStripView: NSViewRepresentable {
+    let fontFamilyName: String?
+    let colorScheme: CandidateColorScheme
+    let isDark: Bool
+
+    private static let sampleItems: [(label: String, text: String)] = [
+        ("1", "文山"),
+        ("2", "文化"),
+        ("3", "文字"),
+        ("4", "文章"),
+        ("5", "文案"),
+    ]
+
+    func makeNSView(context: Context) -> CandidateStripView {
+        let view = CandidateStripView(frame: .zero)
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        view.setContentHuggingPriority(.required, for: .vertical)
+        view.setContentCompressionResistancePriority(.required, for: .horizontal)
+        view.setContentCompressionResistancePriority(.required, for: .vertical)
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: CandidateStripView, context: Context) {
+        apply(to: nsView)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: CandidateStripView,
+        context: Context
+    ) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    private func apply(to view: CandidateStripView) {
+        let targetAppearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        if view.appearance?.name != targetAppearance?.name {
+            view.appearance = targetAppearance
+        }
+        _ = view.apply(
+            items: Self.sampleItems,
+            selected: 0,
+            isHUD: false,
+            hasPrev: false,
+            hasNext: true
+        )
     }
 }
 

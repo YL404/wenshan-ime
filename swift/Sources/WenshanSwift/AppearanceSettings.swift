@@ -58,7 +58,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                     selectedTextColor: NSColor.alternateSelectedControlTextColor,
                     selectedLabelColor: NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: NSColor(srgbRed: 0.14, green: 0.14, blue: 0.16, alpha: 0.86)
+                    previewSurfaceColor: srgb(0.14, 0.14, 0.16, 0.88)
                 )
             } else {
                 return CandidatePalette(
@@ -71,7 +71,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                     selectedTextColor: NSColor.alternateSelectedControlTextColor,
                     selectedLabelColor: NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 0.86)
+                    previewSurfaceColor: srgb(0.96, 0.96, 0.97, 0.88)
                 )
             }
 
@@ -79,7 +79,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.11, 0.10, 0.09, 0.52),
+                    panelTintColor: srgb(0.11, 0.10, 0.09, 0.46),
                     normalTextColor: srgb(0.96, 0.93, 0.88, 0.96),
                     normalLabelColor: srgb(0.78, 0.73, 0.67, 0.78),
                     normalTextShadow: true,
@@ -91,16 +91,16 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                 )
             } else {
                 return CandidatePalette(
-                    panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.97, 0.94, 0.89, 0.64),
-                    normalTextColor: srgb(0.14, 0.12, 0.10, 0.96),
-                    normalLabelColor: srgb(0.42, 0.37, 0.32, 0.84),
+                    panelGlassStyle: .regular,
+                    panelTintColor: nil,
+                    normalTextColor: srgb(0.18, 0.14, 0.12, 0.96),
+                    normalLabelColor: srgb(0.46, 0.39, 0.35, 0.84),
                     normalTextShadow: false,
-                    selectionTintColor: srgb(0.76, 0.24, 0.18, 0.94),
+                    selectionTintColor: srgb(0.76, 0.24, 0.18, 0.92),
                     selectedTextColor: srgb(1.0, 0.99, 0.98, 0.98),
                     selectedLabelColor: srgb(1.0, 0.95, 0.93, 0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: srgb(0.97, 0.94, 0.89, 0.94)
+                    previewSurfaceColor: srgb(0.96, 0.95, 0.94, 0.90)
                 )
             }
 
@@ -108,7 +108,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.08, 0.11, 0.17, 0.52),
+                    panelTintColor: srgb(0.08, 0.11, 0.17, 0.46),
                     normalTextColor: srgb(0.92, 0.95, 0.99, 0.96),
                     normalLabelColor: srgb(0.68, 0.76, 0.86, 0.78),
                     normalTextShadow: true,
@@ -120,16 +120,16 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                 )
             } else {
                 return CandidatePalette(
-                    panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.93, 0.95, 0.98, 0.64),
-                    normalTextColor: srgb(0.11, 0.15, 0.22, 0.96),
-                    normalLabelColor: srgb(0.35, 0.42, 0.52, 0.84),
+                    panelGlassStyle: .regular,
+                    panelTintColor: nil,
+                    normalTextColor: srgb(0.12, 0.16, 0.24, 0.96),
+                    normalLabelColor: srgb(0.36, 0.43, 0.54, 0.84),
                     normalTextShadow: false,
-                    selectionTintColor: srgb(0.19, 0.35, 0.58, 0.94),
+                    selectionTintColor: srgb(0.19, 0.35, 0.58, 0.92),
                     selectedTextColor: srgb(0.98, 0.99, 1.0, 0.98),
                     selectedLabelColor: srgb(0.90, 0.94, 1.0, 0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: srgb(0.93, 0.95, 0.98, 0.94)
+                    previewSurfaceColor: srgb(0.95, 0.96, 0.98, 0.90)
                 )
             }
 
@@ -137,7 +137,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.07, 0.13, 0.11, 0.52),
+                    panelTintColor: srgb(0.07, 0.13, 0.11, 0.46),
                     normalTextColor: srgb(0.92, 0.97, 0.94, 0.96),
                     normalLabelColor: srgb(0.68, 0.81, 0.75, 0.78),
                     normalTextShadow: true,
@@ -149,16 +149,16 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                 )
             } else {
                 return CandidatePalette(
-                    panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.92, 0.96, 0.94, 0.64),
-                    normalTextColor: srgb(0.10, 0.19, 0.15, 0.96),
-                    normalLabelColor: srgb(0.33, 0.46, 0.40, 0.84),
+                    panelGlassStyle: .regular,
+                    panelTintColor: nil,
+                    normalTextColor: srgb(0.10, 0.20, 0.16, 0.96),
+                    normalLabelColor: srgb(0.34, 0.47, 0.41, 0.84),
                     normalTextShadow: false,
-                    selectionTintColor: srgb(0.14, 0.47, 0.36, 0.94),
+                    selectionTintColor: srgb(0.14, 0.47, 0.36, 0.92),
                     selectedTextColor: srgb(0.98, 1.0, 0.99, 0.98),
                     selectedLabelColor: srgb(0.90, 0.98, 0.95, 0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: srgb(0.92, 0.96, 0.94, 0.94)
+                    previewSurfaceColor: srgb(0.94, 0.97, 0.95, 0.90)
                 )
             }
 
@@ -166,7 +166,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.13, 0.10, 0.07, 0.54),
+                    panelTintColor: srgb(0.13, 0.10, 0.07, 0.48),
                     normalTextColor: srgb(0.97, 0.93, 0.86, 0.96),
                     normalLabelColor: srgb(0.82, 0.73, 0.62, 0.78),
                     normalTextShadow: true,
@@ -178,16 +178,16 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                 )
             } else {
                 return CandidatePalette(
-                    panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.98, 0.95, 0.90, 0.64),
-                    normalTextColor: srgb(0.20, 0.14, 0.09, 0.96),
-                    normalLabelColor: srgb(0.49, 0.39, 0.29, 0.84),
+                    panelGlassStyle: .regular,
+                    panelTintColor: nil,
+                    normalTextColor: srgb(0.21, 0.15, 0.09, 0.96),
+                    normalLabelColor: srgb(0.50, 0.40, 0.30, 0.84),
                     normalTextShadow: false,
-                    selectionTintColor: srgb(0.75, 0.41, 0.12, 0.94),
+                    selectionTintColor: srgb(0.75, 0.41, 0.12, 0.92),
                     selectedTextColor: srgb(1.0, 0.99, 0.97, 0.98),
                     selectedLabelColor: srgb(1.0, 0.95, 0.89, 0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: srgb(0.98, 0.95, 0.90, 0.94)
+                    previewSurfaceColor: srgb(0.97, 0.96, 0.94, 0.90)
                 )
             }
 
@@ -195,7 +195,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.08, 0.08, 0.09, 0.50),
+                    panelTintColor: srgb(0.08, 0.08, 0.09, 0.46),
                     normalTextColor: srgb(0.97, 0.97, 0.98, 0.96),
                     normalLabelColor: srgb(0.74, 0.74, 0.78, 0.78),
                     normalTextShadow: true,
@@ -216,7 +216,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                     selectedTextColor: srgb(0.99, 0.99, 1.0, 0.98),
                     selectedLabelColor: srgb(0.86, 0.86, 0.90, 0.84),
                     selectedTextShadow: false,
-                    previewSurfaceColor: srgb(0.96, 0.96, 0.97, 0.94)
+                    previewSurfaceColor: srgb(0.96, 0.96, 0.97, 0.90)
                 )
             }
 
@@ -224,7 +224,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.11, 0.09, 0.16, 0.52),
+                    panelTintColor: srgb(0.11, 0.09, 0.16, 0.46),
                     normalTextColor: srgb(0.95, 0.93, 0.99, 0.96),
                     normalLabelColor: srgb(0.77, 0.72, 0.86, 0.78),
                     normalTextShadow: true,
@@ -236,16 +236,16 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                 )
             } else {
                 return CandidatePalette(
-                    panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.96, 0.94, 0.98, 0.64),
-                    normalTextColor: srgb(0.17, 0.12, 0.24, 0.96),
-                    normalLabelColor: srgb(0.45, 0.38, 0.55, 0.84),
+                    panelGlassStyle: .regular,
+                    panelTintColor: nil,
+                    normalTextColor: srgb(0.18, 0.13, 0.26, 0.96),
+                    normalLabelColor: srgb(0.46, 0.39, 0.56, 0.84),
                     normalTextShadow: false,
-                    selectionTintColor: srgb(0.47, 0.30, 0.72, 0.94),
+                    selectionTintColor: srgb(0.47, 0.30, 0.72, 0.92),
                     selectedTextColor: srgb(0.99, 0.98, 1.0, 0.98),
                     selectedLabelColor: srgb(0.94, 0.90, 1.0, 0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: srgb(0.96, 0.94, 0.98, 0.94)
+                    previewSurfaceColor: srgb(0.96, 0.95, 0.98, 0.90)
                 )
             }
 
@@ -253,7 +253,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
             if isDark {
                 return CandidatePalette(
                     panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.14, 0.09, 0.12, 0.52),
+                    panelTintColor: srgb(0.14, 0.09, 0.12, 0.46),
                     normalTextColor: srgb(0.98, 0.93, 0.95, 0.96),
                     normalLabelColor: srgb(0.84, 0.72, 0.77, 0.78),
                     normalTextShadow: true,
@@ -265,16 +265,16 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                 )
             } else {
                 return CandidatePalette(
-                    panelGlassStyle: .clear,
-                    panelTintColor: srgb(0.98, 0.94, 0.95, 0.64),
-                    normalTextColor: srgb(0.22, 0.12, 0.16, 0.96),
-                    normalLabelColor: srgb(0.52, 0.37, 0.43, 0.84),
+                    panelGlassStyle: .regular,
+                    panelTintColor: nil,
+                    normalTextColor: srgb(0.23, 0.13, 0.17, 0.96),
+                    normalLabelColor: srgb(0.53, 0.38, 0.44, 0.84),
                     normalTextShadow: false,
-                    selectionTintColor: srgb(0.76, 0.25, 0.44, 0.94),
+                    selectionTintColor: srgb(0.76, 0.25, 0.44, 0.92),
                     selectedTextColor: srgb(1.0, 0.98, 0.99, 0.98),
                     selectedLabelColor: srgb(1.0, 0.92, 0.95, 0.86),
                     selectedTextShadow: true,
-                    previewSurfaceColor: srgb(0.98, 0.94, 0.95, 0.94)
+                    previewSurfaceColor: srgb(0.98, 0.95, 0.96, 0.90)
                 )
             }
         }
@@ -570,7 +570,6 @@ final class AppearanceSettings {
                 defaults.removeObject(forKey: Keys.fontFamily)
             }
             refreshFontCache()
-            onChange?()
         }
     }
 
@@ -578,15 +577,11 @@ final class AppearanceSettings {
         didSet {
             guard colorScheme != oldValue else { return }
             defaults.set(colorScheme.rawValue, forKey: Keys.colorScheme)
-            onChange?()
         }
     }
 
     private(set) var regularFont: NSFont
     private(set) var selectedFont: NSFont
-
-    /// 设置变更时的外部通知钩子（例如刷新正在显示的桌面预览候选窗）。
-    @ObservationIgnored var onChange: (() -> Void)?
 
     @ObservationIgnored private let defaults: UserDefaults
 

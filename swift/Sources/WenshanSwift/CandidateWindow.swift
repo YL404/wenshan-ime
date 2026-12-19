@@ -1,44 +1,33 @@
 import AppKit
 import WenshanCore
 
-/// 候选窗是一个「永远不会成为焦点」的浮动面板：NSPanel 带
-/// .nonactivatingPanel，所以点它不会抢走当前 App 的焦点。
-///
-/// 外观：面板底是液态玻璃（NSGlassEffectView），按当前配色方案与系统浅/深外观切换
-/// 玻璃基底、文字色与高亮色块；字体跟随外观设置。
-/// 同一个面板也用来显示模式提示（中文/英文/全角/半角）与外观桌面预览。
+/// 候选条本体视图：真实候选窗与外观设置预览共用同一份 NSGlassEffectView、
+/// 强调色玻璃块、字体与排版逻辑，确保预览与实际输入效果一致。
 @MainActor
-final class CandidateWindow {
-    private enum DisplayMode {
-        case hidden
-        case candidates
-        case hud
-        case preview
-    }
-
-    private struct PreviewState {
-        let items: [(label: String, text: String)]
-        let caret: NSRect
-        let hasPrev: Bool
-        let hasNext: Bool
-    }
-
+final class CandidateStripView: NSView {
     private struct Chip {
         let label: NSTextField
         let text: NSTextField
     }
 
-    private let panel: NSPanel
+    private struct RenderState {
+        let items: [(label: String, text: String)]
+        let selected: Int
+        let isHUD: Bool
+        let hasPrev: Bool
+        let hasNext: Bool
+    }
+
     private let glass: NSGlassEffectView
     private let content: NSView
     private let selectionGlass: NSGlassEffectView
     private let prevHint: NSImageView
     private let moreHint: NSImageView
     private var chips: [Chip] = []
+    private var lastState: RenderState?
+    private var measuredSize = NSSize(width: 10, height: 10)
 
     private let labelFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-    private var displayMode: DisplayMode = .hidden
-    private var previewState: PreviewState?
 
     private let candPadX = 6.0  // 色块内左右留白
     private let hudPadX = 10.0  // 模式提示内左右留白
@@ -62,14 +51,13 @@ final class CandidateWindow {
         return shadow
     }()
 
-    init() {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
-            styleMask: [.nonactivatingPanel],
-            backing: .buffered,
-            defer: false)
-        let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+    override var intrinsicContentSize: NSSize {
+        measuredSize
+    }
+
+    override init(frame frameRect: NSRect) {
+        let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: frameRect.size))
+        let content = NSView(frame: NSRect(origin: .zero, size: frameRect.size))
         let selection = NSGlassEffectView(frame: .zero)
         // .regular 会把 tint 洗成灰色，只有 .clear 能真正带出强调色。
         selection.style = .clear
@@ -86,28 +74,19 @@ final class CandidateWindow {
             systemSymbolName: "chevron.right", accessibilityDescription: "还有下一页")
         hint.symbolConfiguration = symbolConfig
 
-        self.panel = panel
         self.glass = glass
         self.content = content
         self.selectionGlass = selection
         self.prevHint = prev
         self.moreHint = hint
 
-        panel.level = .popUpMenu
-        panel.isOpaque = false
-        // 玻璃自己画边缘高光和投影，窗口阴影再叠一层会发灰。
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        // 窗口默认背景接近白色，会从玻璃的圆角缺口露出来，必须设成透明。
-        panel.backgroundColor = .clear
-        panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = false
+        super.init(frame: frameRect)
 
         glass.style = .clear
         glass.cornerRadius = candRadius
         glass.contentView = content
-        panel.contentView = glass
+        glass.autoresizingMask = [.width, .height]
+        addSubview(glass)
 
         // 选中玻璃放在所有文字下面，随选中的候选移动；未选中时不显示。
         content.addSubview(selection)
@@ -115,13 +94,14 @@ final class CandidateWindow {
         prev.isHidden = true
         content.addSubview(prev)
 
+        let initialFont = AppearanceSettings.shared.regularFont
         for _ in 0..<maxChips {
             // 序号、候选两个文字视图的尺寸都等于实测文字大小，这样才能真正居中。
             let label = makeField(font: labelFont, alignment: .center)
             label.isHidden = true
             content.addSubview(label)
 
-            let text = makeField(font: AppearanceSettings.shared.regularFont, alignment: .left)
+            let text = makeField(font: initialFont, alignment: .left)
             text.isHidden = true
             content.addSubview(text)
 
@@ -133,87 +113,67 @@ final class CandidateWindow {
         content.addSubview(hint)
     }
 
-    /// 显示候选列表，第 1 个填高亮色。hasPrev / hasNext 为真时在两端画翻页箭头。
-    func show(_ cands: [Candidate], caret: NSRect, hasPrev: Bool = false, hasNext: Bool) {
-        displayMode = .candidates
-        previewState = nil
-        let items = cands.enumerated().map { (label: "\($0.offset + 1)", text: $0.element.text) }
-        layout(items: items, selected: 0, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    /// 显示一小段模式提示。
-    func showText(_ text: String, caret: NSRect) {
-        displayMode = .hud
-        previewState = nil
-        layout(items: [(label: "", text: text)], selected: -1, caret: caret, hasPrev: false, hasNext: false)
-    }
-
-    /// 外观设置窗口触发的桌面真实玻璃预览。
-    func showPreview(_ texts: [String], caret: NSRect, hasPrev: Bool = false, hasNext: Bool = true) {
-        let items = texts.enumerated().map { (label: "\($0.offset + 1)", text: $0.element) }
-        displayMode = .preview
-        previewState = PreviewState(items: items, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
-        layout(items: items, selected: 0, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
-    }
-
-    /// 正在显示桌面预览时，用最新字体与配色实时重排。
-    @discardableResult
-    func refreshPreviewIfVisible() -> Bool {
-        guard displayMode == .preview, let state = previewState else { return false }
-        layout(
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        guard let state = lastState else { return }
+        _ = apply(
             items: state.items,
-            selected: 0,
-            caret: state.caret,
+            selected: state.selected,
+            isHUD: state.isHUD,
             hasPrev: state.hasPrev,
             hasNext: state.hasNext)
-        return true
     }
 
-    func hide() {
-        guard displayMode != .hidden else { return }
-        panel.orderOut(nil)
-        displayMode = .hidden
-        previewState = nil
-    }
-
-    /// 只收模式提示；候选列表或预览正显示时不动它。
-    func hideHUD() {
-        if displayMode == .hud { hide() }
-    }
-
-    /// 只收桌面预览；用户已开始真正打字时不动候选列表。
-    func hidePreview() {
-        if displayMode == .preview { hide() }
-    }
-
-    private func layout(
+    @discardableResult
+    func apply(
         items: [(label: String, text: String)],
         selected: Int,
-        caret: NSRect,
+        isHUD: Bool,
         hasPrev: Bool,
         hasNext: Bool
-    ) {
-        // 选中色块和文字颜色要在面板当前系统外观下取值，
-        // 所以整段布局放在这个外观里做。
-        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
-            layoutInAppearance(
-                items: items, selected: selected, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
+    ) -> NSSize {
+        lastState = RenderState(
+            items: items,
+            selected: selected,
+            isHUD: isHUD,
+            hasPrev: hasPrev,
+            hasNext: hasNext)
+        var size = measuredSize
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            size = layoutInCurrentAppearance(
+                items: items,
+                selected: selected,
+                isHUD: isHUD,
+                hasPrev: hasPrev,
+                hasNext: hasNext)
         }
+        let sizeChanged = measuredSize != size
+        measuredSize = size
+        glass.frame = NSRect(origin: .zero, size: size)
+        content.frame = NSRect(origin: .zero, size: size)
+        if sizeChanged {
+            invalidateIntrinsicContentSize()
+        }
+        return size
     }
 
-    private func layoutInAppearance(
+    private func layoutInCurrentAppearance(
         items: [(label: String, text: String)],
         selected: Int,
-        caret: NSRect,
+        isHUD: Bool,
         hasPrev: Bool,
         hasNext: Bool
-    ) {
-        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    ) -> NSSize {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let settings = AppearanceSettings.shared
         let palette = settings.palette(isDark: isDark)
         let regularFont = settings.regularFont
         let selectedFont = settings.selectedFont
-        let isHUD = displayMode == .hud
 
         glass.style = palette.panelGlassStyle
         glass.tintColor = palette.panelTintColor
@@ -332,28 +292,7 @@ final class CandidateWindow {
 
         let width = x - candGap + candOuter
         let height = maxH + 2 * candOuter
-        panel.setContentSize(NSSize(width: width, height: height))
-
-        // 光标下方放不下就翻到上方。「放不下」按光标所在屏幕的可用区域算：
-        // Dock 在底部或副屏不从 0 开始时，和 0 比会判成放得下，再被下面的
-        // 边界修正推回来盖住正在输入的那一行。
-        let screen = screenFrame(for: caret)
-        var top = caret.minY - 4
-        if top - height < (screen?.minY ?? 0) {
-            top = caret.minY + caret.height + height + 4
-        }
-        // 贴着屏幕边缘时收回来，别让候选条跑到屏幕外面。
-        var point = NSPoint(x: caret.minX, y: top)
-        if let screen {
-            if point.x + width > screen.maxX { point.x = screen.maxX - width }
-            if point.x < screen.minX { point.x = screen.minX }
-            if point.y > screen.maxY { point.y = screen.maxY }
-            if point.y - height < screen.minY { point.y = screen.minY + height }
-        }
-        panel.setFrameTopLeftPoint(point)
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
-        }
+        return NSSize(width: width, height: height)
     }
 
     /// 用属性文本设置文字；颜色、字体和阴影都走这一处，不会在切选中态或外观时漏掉。
@@ -375,6 +314,105 @@ final class CandidateWindow {
             attrs[.shadow] = shadow
         }
         field.attributedStringValue = NSAttributedString(string: string, attributes: attrs)
+    }
+}
+
+/// 候选窗是一个「永远不会成为焦点」的浮动面板：NSPanel 带
+/// .nonactivatingPanel，所以点它不会抢走当前 App 的焦点。
+/// 同一个面板也用来显示模式提示（中文/英文/全角/半角）。
+@MainActor
+final class CandidateWindow {
+    private let panel: NSPanel
+    private let stripView: CandidateStripView
+    private var shown = false
+    private var isHUD = false
+
+    init() {
+        let initialRect = NSRect(x: 0, y: 0, width: 10, height: 10)
+        let panel = NSPanel(
+            contentRect: initialRect,
+            styleMask: [.nonactivatingPanel],
+            backing: .buffered,
+            defer: false)
+        let stripView = CandidateStripView(frame: initialRect)
+
+        self.panel = panel
+        self.stripView = stripView
+
+        panel.level = .popUpMenu
+        panel.isOpaque = false
+        // 玻璃自己画边缘高光和投影，窗口阴影再叠一层会发灰。
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // 窗口默认背景接近白色，会从玻璃的圆角缺口露出来，必须设成透明。
+        panel.backgroundColor = .clear
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.contentView = stripView
+    }
+
+    /// 显示候选列表，第 1 个填高亮色。hasPrev / hasNext 为真时在两端画翻页箭头。
+    func show(_ cands: [Candidate], caret: NSRect, hasPrev: Bool = false, hasNext: Bool) {
+        isHUD = false
+        let items = cands.enumerated().map { (label: "\($0.offset + 1)", text: $0.element.text) }
+        present(items: items, selected: 0, caret: caret, hasPrev: hasPrev, hasNext: hasNext)
+    }
+
+    /// 显示一小段模式提示。
+    func showText(_ text: String, caret: NSRect) {
+        isHUD = true
+        present(items: [(label: "", text: text)], selected: -1, caret: caret, hasPrev: false, hasNext: false)
+    }
+
+    func hide() {
+        guard shown else { return }
+        panel.orderOut(nil)
+        shown = false
+        isHUD = false
+    }
+
+    /// 只收模式提示；候选列表正显示时不动它。
+    func hideHUD() {
+        if isHUD { hide() }
+    }
+
+    private func present(
+        items: [(label: String, text: String)],
+        selected: Int,
+        caret: NSRect,
+        hasPrev: Bool,
+        hasNext: Bool
+    ) {
+        let size = stripView.apply(
+            items: items,
+            selected: selected,
+            isHUD: isHUD,
+            hasPrev: hasPrev,
+            hasNext: hasNext)
+        panel.setContentSize(size)
+
+        // 光标下方放不下就翻到上方。「放不下」按光标所在屏幕的可用区域算：
+        // Dock 在底部或副屏不从 0 开始时，和 0 比会判成放得下，再被下面的
+        // 边界修正推回来盖住正在输入的那一行。
+        let screen = screenFrame(for: caret)
+        var top = caret.minY - 4
+        if top - size.height < (screen?.minY ?? 0) {
+            top = caret.minY + caret.height + size.height + 4
+        }
+        // 贴着屏幕边缘时收回来，别让候选条跑到屏幕外面。
+        var point = NSPoint(x: caret.minX, y: top)
+        if let screen {
+            if point.x + size.width > screen.maxX { point.x = screen.maxX - size.width }
+            if point.x < screen.minX { point.x = screen.minX }
+            if point.y > screen.maxY { point.y = screen.maxY }
+            if point.y - size.height < screen.minY { point.y = screen.minY + size.height }
+        }
+        panel.setFrameTopLeftPoint(point)
+        if !shown {
+            panel.orderFrontRegardless()
+            shown = true
+        }
     }
 
     /// 返回包含光标所在屏幕的可用区域（已扣掉菜单栏和 Dock）。
