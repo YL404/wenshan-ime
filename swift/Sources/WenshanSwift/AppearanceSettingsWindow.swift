@@ -269,7 +269,7 @@ private struct AppearanceSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            let columns = [GridItem(.adaptive(minimum: 108), spacing: 8)]
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
             LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(CandidateColorScheme.allCases) { scheme in
                     ColorSchemeCard(

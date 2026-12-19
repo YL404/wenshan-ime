@@ -12,6 +12,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
     case amber
     case monochrome
     case wisteria
+    case sakura
 
     var id: String { rawValue }
 
@@ -24,6 +25,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
         case .amber: return "琥珀暖茶"
         case .monochrome: return "黑白极简"
         case .wisteria: return "暮霞紫藤"
+        case .sakura: return "落樱海棠"
         }
     }
 
@@ -36,6 +38,7 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
         case .amber: return "暖茶玻璃配琥珀高亮"
         case .monochrome: return "通透玻璃配黑白反色"
         case .wisteria: return "柔白玻璃配紫藤高亮"
+        case .sakura: return "淡樱玻璃配海棠高亮"
         }
     }
 
@@ -243,6 +246,35 @@ enum CandidateColorScheme: String, CaseIterable, Identifiable, Sendable {
                     selectedLabelColor: srgb(0.94, 0.90, 1.0, 0.86),
                     selectedTextShadow: true,
                     previewSurfaceColor: srgb(0.96, 0.94, 0.98, 0.94)
+                )
+            }
+
+        case .sakura:
+            if isDark {
+                return CandidatePalette(
+                    panelGlassStyle: .clear,
+                    panelTintColor: srgb(0.14, 0.09, 0.12, 0.52),
+                    normalTextColor: srgb(0.98, 0.93, 0.95, 0.96),
+                    normalLabelColor: srgb(0.84, 0.72, 0.77, 0.78),
+                    normalTextShadow: true,
+                    selectionTintColor: srgb(0.80, 0.31, 0.49, 0.90),
+                    selectedTextColor: srgb(1.0, 0.98, 0.99, 0.98),
+                    selectedLabelColor: srgb(1.0, 0.92, 0.95, 0.84),
+                    selectedTextShadow: true,
+                    previewSurfaceColor: srgb(0.19, 0.13, 0.16, 0.92)
+                )
+            } else {
+                return CandidatePalette(
+                    panelGlassStyle: .clear,
+                    panelTintColor: srgb(0.98, 0.94, 0.95, 0.64),
+                    normalTextColor: srgb(0.22, 0.12, 0.16, 0.96),
+                    normalLabelColor: srgb(0.52, 0.37, 0.43, 0.84),
+                    normalTextShadow: false,
+                    selectionTintColor: srgb(0.76, 0.25, 0.44, 0.94),
+                    selectedTextColor: srgb(1.0, 0.98, 0.99, 0.98),
+                    selectedLabelColor: srgb(1.0, 0.92, 0.95, 0.86),
+                    selectedTextShadow: true,
+                    previewSurfaceColor: srgb(0.98, 0.94, 0.95, 0.94)
                 )
             }
         }
