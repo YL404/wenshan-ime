@@ -13,6 +13,7 @@ let package = Package(
         .executable(name: "WenshanSwift", targets: ["WenshanSwift"]),
         .executable(name: "dictgen", targets: ["dictgen"]),
         .executable(name: "icon", targets: ["icon"]),
+        .executable(name: "eval", targets: ["eval"]),
     ],
     targets: [
         .target(name: "WenshanCore"),
@@ -24,6 +25,7 @@ let package = Package(
         ),
         .executableTarget(name: "dictgen", dependencies: ["WenshanCore"]),
         .executableTarget(name: "icon"),
+        .executableTarget(name: "eval", dependencies: ["WenshanCore"]),
         .testTarget(name: "WenshanCoreTests", dependencies: ["WenshanCore"]),
         .testTarget(name: "WenshanClipboardTests", dependencies: ["WenshanClipboard"]),
         .testTarget(name: "DictgenTests", dependencies: ["dictgen", "WenshanCore"]),

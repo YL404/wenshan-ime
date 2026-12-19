@@ -1,0 +1,130 @@
+# 双拼长句评测语料（每行：分类<TAB>目标文本<TAB>空格分隔全拼[<TAB>光标前文]）
+# 单句长度 4-16 字，契合文山 32 字节双拼缓冲上限。
+
+# --- daily: 日常口语与生活 ---
+daily	我们明天下午一起去吃火锅吧	wo men ming tian xia wu yi qi qu chi huo guo ba
+daily	你最近有没有空一起看看这个问题	ni zui jin you mei you kong yi qi kan kan zhe ge wen ti
+daily	今天天气真不错适合出去散步	jin tian tian qi zhen bu cuo shi he chu qu san bu
+daily	我刚才在路上遇到一个老朋友	wo gang cai zai lu shang yu dao yi ge lao peng you
+daily	周末打算在家好好休息两天	zhou mo da suan zai jia hao hao xiu xi liang tian
+daily	晚上加班太晚记得早点回家	wan shang jia ban tai wan ji de zao dian hui jia
+daily	这家店的咖啡味道非常不错	zhe jia dian de ka fei wei dao fei chang bu cuo
+daily	请帮我把窗户打开透透气	qing bang wo ba chuang hu da kai tou tou qi
+daily	明天早上的会议改到十点开始	ming tian zao shang de hui yi gai dao shi dian kai shi
+daily	下个月计划去云南旅游一周	xia ge yue ji hua qu yun nan lv you yi zhou
+daily	我觉得这件事应该尽快处理	wo jue de zhe jian shi ying gai jin kuai chu li
+daily	刚刚收到快递通知要去楼下取	gang gang shou dao kuai di tong zhi yao qu lou xia qu
+daily	最近工作太忙都没时间运动	zui jin gong zuo tai mang dou mei shi jian yun dong
+daily	他昨天晚上看书看到很晚才睡	ta zuo tian wan shang kan shu kan dao hen wan cai shui
+daily	外面开始下雨了出门记得带伞	wai mian kai shi xia yu le chu men ji de dai san
+daily	这本小说的情节写得非常精彩	zhe ben xiao shuo de qing jie xie de fei chang jing cai
+daily	我们可以先商量一下具体安排	wo men ke yi xian shang liang yi xia ju ti an pai
+daily	如果有什么需要随时告诉我	ru guo you shen me xu yao sui shi gao su wo
+daily	大家对这个方案都很满意	da jia dui zhe ge fang an dou hen man yi
+daily	时间不早了我们赶紧出发吧	shi jian bu zao le wo men gan jin chu fa ba
+daily	这部电影的画面和配乐都很好	zhe bu dian ying de hua mian he pei yue dou hen hao
+daily	我已经把材料发到你邮箱里了	wo yi jing ba cai liao fa dao ni you xiang li le
+daily	今年夏天的温度比往年高很多	jin nian xia tian de wen du bi wang nian gao hen duo
+daily	你帮我确认一下航班有没有延误	ni bang wo que ren yi xia hang ban you mei you yan wu
+daily	过几天我要回老家看望父母	guo ji tian wo yao hui lao jia kan wang fu mu
+daily	这条路早高峰经常堵车	zhe tiao lu zao gao feng jing chang du che
+daily	先喝口水喘口气再慢慢说	xian he kou shui chuan kou qi zai man man shuo
+daily	她做事一向认真仔细很靠谱	ta zuo shi yi xiang ren zhen zi xi hen kao pu
+daily	我已经提前预约好了明天体检	wo yi jing ti qian yu yue hao le ming tian ti jian
+daily	吃完晚饭我们去江边走一走	chi wan wan fan wo men qu jiang bian zou yi zou
+
+# --- tech: 技术与工程 ---
+tech	这个接口的返回值和文档对不上	zhe ge jie kou de fan hui zhi he wen dang dui bu shang
+tech	我们需要把旧的程序重构成模块	wo men xu yao ba jiu de cheng xu chong gou cheng mo kuai
+tech	数据库查询性能下降需要加索引	shu ju ku cha xun xing neng xia jiang xu yao jia suo yin
+tech	排查了一下发现是缓存没有失效	pai cha le yi xia fa xian shi huan cun mei you shi xiao
+tech	本地编译通过但是线上部署失败	ben di bian yi tong guo dan shi xian shang bu shu shi bai
+tech	先把这段代码提交到测试环境验证	xian ba zhe duan dai ma ti jiao dao ce shi huan jing yan zheng
+tech	内存占用太高可能是对象没有释放	nei cun zhan yong tai gao ke neng shi dui xiang mei you shi fang
+tech	单元测试全部通过之后再合并代码	dan yuan ce shi quan bu tong guo zhi hou zai he bing dai ma
+tech	前端页面在移动端显示有点错位	qian duan ye mian zai yi dong duan xian shi you dian cuo wei
+tech	日志里没有打印出具体的错误信息	ri zhi li mei you da yin chu ju ti de cuo wu xin xi
+tech	我们需要降低每次按键的响应延迟	wo men xu yao jiang di mei ci an jian de xiang ying yan chi
+tech	这套词表在构建时编译成二进制	zhe tao ci biao zai gou jian shi bian yi cheng er jin zhi
+tech	多进程通信的开销比想象中大	duo jin cheng tong xin de kai xiao bi xiang xiang zhong da
+tech	网络请求超时的时候应该自动重试	wang luo qing qiu chao shi de shi hou ying gai zi dong chong shi
+tech	把配置文件里的敏感信息全部移除	ba pei zhi wen jian li de min gan xin xi quan bu yi chu
+tech	算法的时间复杂度可以进一步优化	suan fa de shi jian fu za du ke yi jin yi bu you hua
+tech	并发写入时必须做好加锁保护	bing fa xie ru shi bi xu zuo hao jia suo bao hu
+tech	升级依赖之后出现了一些兼容性问题	sheng ji yi lai zhi hou chu xian le yi xie jian rong xing wen ti
+tech	我们可以用二分查找快速定位区间	wo men ke yi yong er fen cha zhao kuai su ding wei qu jian
+tech	这个分支的改动太大建议拆开提交	zhe ge fen zhi de gai dong tai da jian yi chai kai ti jiao
+tech	模型权重采用只读内存映射加载	mo xing quan zhong cai yong zhi du nei cun ying she jia zai
+tech	上线前先在灰度环境观察半小时	shang xian qian xian zai hui du huan jing guan cha ban xiao shi
+tech	输入法在切换应用后要清空上下文	shu ru fa zai qie huan ying yong hou yao qing kong shang xia wen
+tech	用户词频记录需要定期淘汰低频词	yong hu ci pin ji lu xu yao ding qi tao tai di pin ci
+tech	客户端和服务端的数据格式不一致	ke hu duan he fu wu duan de shu ju ge shi bu yi zhi
+tech	把热路径上的字符串拷贝尽量省掉	ba re lu jing shang de zi fu chuan kao bei jin liang sheng diao
+tech	系统在后台空闲时会自动回收内存	xi tong zai hou tai kong xian shi hui zi dong hui shou nei cun
+tech	这次发布主要修复了几个崩溃问题	zhe ci fa bu zhu yao xiu fu le ji ge beng kui wen ti
+tech	候选窗口的排版逻辑可以继续简化	hou xuan chuang kou de pai ban luo ji ke yi ji xu jian hua
+tech	自动化脚本已经集成到持续构建里	zi dong hua jiao ben yi jing ji cheng dao chi xu gou jian li
+
+# --- ambiguous: 同音歧义与断词陷阱 ---
+ambiguous	冷静地分析一下当前的情况	leng jing de fen xi yi xia dang qian de qing kuang
+ambiguous	在会议室里讨论下个季度的计划	zai hui yi shi li tao lun xia ge ji du de ji hua
+ambiguous	我们要把旧的程式改成新的架构	wo men yao ba jiu de cheng shi gai cheng xin de jia gou
+ambiguous	反映情况的时候一定要实事求是	fan ying qing kuang de shi hou yi ding yao shi shi qiu shi
+ambiguous	他戴口罩走出酒店大门	ta dai kou zhao zou chu jiu dian da men
+ambiguous	这件事的前因后果必须调查清楚	zhe jian shi de qian yin hou guo bi xu diao cha qing chu
+ambiguous	不要因为一时冲动做出错误决定	bu yao yin wei yi shi chong dong zuo chu cuo wu jue ding
+ambiguous	他在比赛中发挥出了最佳水平	ta zai bi sai zhong fa hui chu le zui jia shui ping
+ambiguous	双方经过协商达成了初步共识	shuang fang jing guo xie shang da cheng le chu bu gong shi
+ambiguous	我们需要在质量和速度之间做平衡	wo men xu yao zai zhi liang he su du zhi jian zuo ping heng
+ambiguous	这个方案在实践中证明非常有效	zhe ge fang an zai shi jian zhong zheng ming fei chang you xiao
+ambiguous	他们正在全力以赴准备最终答辩	ta men zheng zai quan li yi fu zhun bei zui zhong da bian
+ambiguous	所有参与人员都要提前熟悉流程	suo you can yu ren yuan dou yao ti qian shu xi liu cheng
+ambiguous	这项政策对中小企业有很大帮助	zhe xiang zheng ce dui zhong xiao qi ye you hen da bang zhu
+ambiguous	从目前的数据来看趋势比较乐观	cong mu qian de shu ju lai kan qu shi bi jiao le guan
+ambiguous	我们要充分尊重用户的个人隐私	wo men yao chong fen zun zhong yong hu de ge ren yin si
+ambiguous	由于天气原因户外活动临时取消	you yu tian qi yuan yin hu wai huo dong lin shi qu xiao
+ambiguous	他用简洁明了的语言概括了重点	ta yong jian jie ming liao de yu yan gai kuo le zhong dian
+ambiguous	请仔细核对表格里的每一项数字	qing zi xi he dui biao ge li de mei yi xiang shu zi
+ambiguous	新版本在稳定性和流畅度上更好	xin ban ben zai wen ding xing he liu chang du shang geng hao
+ambiguous	如果遇到异常情况请立刻联系客服	ru guo yu dao yi chang qing kuang qing li ke lian xi ke fu
+ambiguous	这批货物预计明天上午送达仓库	zhe pi huo wu yu ji ming tian shang wu song da cang ku
+ambiguous	我们要把有限的资源用在刀刃上	wo men yao ba you xian de zi yuan yong zai dao ren shang
+ambiguous	她的建议为项目推进打开了新思路	ta de jian yi wei xiang mu tui jin da kai le xin si lu
+ambiguous	大家各抒己见很快找到了突破口	da jia ge shu ji jian hen kuai zhao dao le tu po kou
+ambiguous	这个结论还需要更多实验来验证	zhe ge jie lun hai xu yao geng duo shi yan lai yan zheng
+ambiguous	连续加班几天大家都显得很疲惫	lian xu jia ban ji tian da jia dou xian de hen pi bei
+ambiguous	为了保证进度我们决定分头行动	wei le bao zheng jin du wo men jue ding fen tou xing dong
+ambiguous	他在公开场合表达了诚挚的谢意	ta zai gong kai chang he biao da le cheng zhi de xie yi
+ambiguous	这套机制能够有效防止数据丢失	zhe tao ji zhi neng gou you xiao fang zhi shu ju diu shi
+
+# --- context: 带光标前文与专名/术语重现 ---
+context	文山输入法的双拼组句很快	wen shan shu ru fa de shuang pin zu ju hen kuai	我最近一直在用文山输入法，体验挺轻快的。
+context	我觉得文山在移动端也很好用	wo jue de wen shan zai yi dong duan ye hen hao yong	刚才提到了文山输入法的词库架构。
+context	林青霞早年的电影非常经典	lin qing xia zao nian de dian ying fei chang jing dian	昨晚大家一直在聊林青霞演过的武侠片。
+context	把自然码的键位再熟悉一下	ba zi ran ma de jian wei zai shu xi yi xia	新手刚转自然码双拼时前两天会有点慢。
+context	张伟今天下午会过来开会	zhang wei jin tian xia wu hui guo lai kai hui	刚收到张伟发来的消息，他说方案改好了。
+context	陈明负责跟进这次线上发布	chen ming fu ze gen jin zhe ci xian shang fa bu	这个模块一直是陈明在维护，找他最清楚。
+context	南山区最近新开了好几家书店	nan shan qu zui jin xin kai le hao ji jia shu dian	我搬到深圳南山区之后通勤方便了不少。
+context	请把雾凇词库同步到最新版本	qing ba wu song ci ku tong bu dao zui xin ban ben	之前对比过万象和雾凇词库的覆盖率。
+context	万象拼音的词频统计非常全面	wan xiang pin yin de ci pin tong ji fei chang quan mian	目前构建脚本默认拉取万象拼音的词库文件。
+context	墨奇辅码用来区分同音字很顺手	mo qi fu ma yong lai qu fen tong yin zi hen shun shou	单字两键之后再补一两位墨奇辅码就能直出。
+context	飞书文档里的评论我已经回复了	fei shu wen dang li de ping lun wo yi jing hui fu le	需求评审的记录都整理在飞书文档里面。
+context	我们用小鹤双拼和自然码做了对比	wo men yong xiao he shuang pin he zi ran ma zuo le dui bi	很多老用户在小鹤双拼和自然码之间纠结。
+context	刘洋刚才提交了一个修复补丁	liu yang gang cai ti jiao le yi ge xiu fu bu ding	这个问题可以问问刘洋，他昨天刚排查过。
+context	这台设备在灰度集群跑了一整夜	zhe tai she bei zai hui du ji qun pao le yi zheng ye	新版本已经发到灰度集群做稳定性观察。
+context	把词格搜索的剪枝阈值调宽一点	ba ci ge sou suo de jian zhi yu zhi tiao kuan yi dian	长句解码的核心是词格搜索和路径打分。
+context	前缀缓存可以避免每键重复计算	qian zhui huan cun ke yi bi mian mei jian chong fu ji suan	为了控制延迟，我们打算引入前缀缓存机制。
+context	重现加权对人名和专名帮助很大	chong xian jia quan dui ren ming he zhuan ming bang zhu hen da	阅读前文并做重现加权几乎不占模型体积。
+context	高德地图在复杂立交桥导航更准	gao de di tu zai fu za li jiao qiao dao hang geng zhun	市区开车我一般还是习惯打开高德地图。
+context	星巴克的新款冷萃咖啡味道不错	xing ba ke de xin kuan leng cui ka fei wei dao bu cuo	楼下那家星巴克早上总是排很长的队。
+context	顺丰速运寄同城文件一般当天到	shun feng su yun ji tong cheng wen jian yi ban dang tian dao	重要合同建议直接发顺丰速运比较稳妥。
+context	青藏高原的紫外线比平原强很多	qing zang gao yuan de zi wai xian bi ping yuan qiang hen duo	夏天去青藏高原自驾一定要注意防晒。
+context	西湖边的梧桐树秋天特别好看	xi hu bian de wu tong shu qiu tian te bie hao kan	每年十月都有很多人去杭州西湖边散步。
+context	把这篇周报同步给产品经理看看	ba zhe pian zhou bao tong bu gei chan pin jing li kan kan	周五下班前记得把本周进展写进周报里。
+context	接下来继续优化候选条的渲染速度	jie xia lai ji xu you hua hou xuan tiao de xuan ran su du	刚才解决了主线程卡顿，接下来要看渲染速度。
+context	我们在苏州园区办了场技术沙龙	wo men zai su zhou yuan qu ban le chang ji shu sha long	下周末我准备去苏州园区拜访几位朋友。
+context	这个音节的声母和韵母都很清晰	zhe ge yin jie de sheng mu he yun mu dou hen qing xi	双拼把每个音节压缩成固定的声母和韵母两键。
+context	记得在提交前运行全部单元测试	ji de zai ti jiao qian yun xing quan bu dan yuan ce shi	按照仓库规范，改完代码必须先过单元测试。
+context	旧的程式在并发场景下容易死锁	jiu de cheng shi zai bing fa chang jing xia rong yi si suo	我们正在把旧的程式逐步迁移到新框架。
+context	可以把常用的邮箱放进自定义短语	ke yi ba chang yong de you xiang fang jin zi ding yi duan yu	模板占位符支持在自定义短语里动态展开时间。
+context	冷启动的时候没有用户词频可以参考	leng qi dong de shi hou mei you yong hu ci pin ke yi can kao	评测时为了公平，一般都在冷启动状态下测试。
