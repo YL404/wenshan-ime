@@ -422,6 +422,7 @@ private struct CandidatePreviewStage: View {
                 colorScheme: colorScheme,
                 isDark: isDark
             )
+            .fixedSize()
         }
         .frame(height: 78)
     }

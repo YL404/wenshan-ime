@@ -85,7 +85,9 @@ final class CandidateStripView: NSView {
         glass.style = .clear
         glass.cornerRadius = candRadius
         glass.contentView = content
-        glass.autoresizingMask = [.width, .height]
+        // 禁止 autoresizingMask：frame 由 apply()/layout() 按实测内容尺寸显式管理，
+        // 避免父视图首次从 .zero 撑开到 intrinsicContentSize 时尺寸增量被叠加成两倍。
+        glass.autoresizingMask = []
         addSubview(glass)
 
         // 选中玻璃放在所有文字下面，随选中的候选移动；未选中时不显示。
@@ -116,6 +118,17 @@ final class CandidateStripView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        let rect = NSRect(origin: .zero, size: measuredSize)
+        if glass.frame != rect {
+            glass.frame = rect
+        }
+        if content.frame != rect {
+            content.frame = rect
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
