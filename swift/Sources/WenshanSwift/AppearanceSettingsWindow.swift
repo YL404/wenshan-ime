@@ -6,10 +6,11 @@ import SwiftUI
 @Observable
 private final class FontCatalogStore {
     private(set) var fonts: [ChineseFontOption] = []
+    private(set) var systemPreviewImage: CGImage? = ChineseFontCatalog.renderSystemPreviewImage(
+        size: AppearanceSettings.candidateFontSize
+    )
     private(set) var isLoading = false
     private(set) var hasLoaded = false
-
-    @ObservationIgnored private var previewFontCache: [String: NSFont] = [:]
 
     func loadIfNeeded() {
         guard !hasLoaded, !isLoading else { return }
@@ -20,29 +21,25 @@ private final class FontCatalogStore {
         guard !isLoading else { return }
         isLoading = true
         Task { @MainActor [weak self] in
-            // CoreText 全字族扫描与字形探测脱离主线程，避免打开设置窗时卡顿。
+            // CoreText 全字族扫描与 2x 预览图离屏光栅化脱离主线程，
+            // 列表滚动时直接复用静态模板位图，避免主线程加载大字体导致掉帧。
             let loaded = await Task.detached(priority: .userInitiated) {
                 ChineseFontCatalog.loadAvailableChineseFonts()
             }.value
             guard let self else { return }
             self.fonts = loaded
-            self.previewFontCache.removeAll()
             self.isLoading = false
             self.hasLoaded = true
         }
     }
+}
 
-    func previewFont(for familyName: String) -> NSFont {
-        if let cached = previewFontCache[familyName] {
-            return cached
-        }
-        let resolved = ChineseFontCatalog.resolveCandidateFonts(
-            familyName: familyName,
-            size: AppearanceSettings.candidateFontSize
-        ).regular
-        previewFontCache[familyName] = resolved
-        return resolved
-    }
+private struct FontListRow: Identifiable {
+    let id: String
+    let familyName: String?
+    let title: String
+    let subtitle: String?
+    let previewImage: CGImage?
 }
 
 /// 通过系统输入法菜单栏打开的轻量外观设置面板。
@@ -163,17 +160,38 @@ private struct AppearanceSettingsView: View {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var showSystemFontRow: Bool {
-        if normalizedQuery.isEmpty { return true }
-        return "跟随系统 默认 system".localizedStandardContains(normalizedQuery)
-    }
-
-    private var filteredFonts: [ChineseFontOption] {
-        guard !normalizedQuery.isEmpty else { return fontStore.fonts }
-        return fontStore.fonts.filter { option in
-            option.displayName.localizedStandardContains(normalizedQuery)
-                || option.familyName.localizedStandardContains(normalizedQuery)
+    private var visibleFontRows: [FontListRow] {
+        var rows: [FontListRow] = []
+        let query = normalizedQuery
+        if query.isEmpty || "跟随系统 默认 system".localizedStandardContains(query) {
+            rows.append(
+                FontListRow(
+                    id: "__system__",
+                    familyName: nil,
+                    title: "跟随系统",
+                    subtitle: "系统默认界面字体",
+                    previewImage: fontStore.systemPreviewImage
+                )
+            )
         }
+        for option in fontStore.fonts {
+            if !query.isEmpty,
+               !option.displayName.localizedStandardContains(query),
+               !option.familyName.localizedStandardContains(query)
+            {
+                continue
+            }
+            rows.append(
+                FontListRow(
+                    id: option.familyName,
+                    familyName: option.familyName,
+                    title: option.displayName,
+                    subtitle: option.displayName == option.familyName ? nil : option.familyName,
+                    previewImage: option.previewImage
+                )
+            )
+        }
+        return rows
     }
 
     private var resolvedPalette: CandidatePalette {
@@ -335,41 +353,35 @@ private struct AppearanceSettingsView: View {
     }
 
     private var fontListContainer: some View {
-        ScrollView {
-            LazyVStack(spacing: 2) {
-                if showSystemFontRow {
+        let rows = visibleFontRows
+        return ZStack {
+            if !fontStore.isLoading && rows.isEmpty {
+                Text("没有匹配的中文字体")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // 使用原生 List（底层 NSTableView 单元格复用）配固定行高与静态模板图，
+                // 保持大字体列表高速滚动流畅。
+                List(rows) { row in
                     FontOptionRow(
-                        title: "跟随系统",
-                        subtitle: "系统默认界面字体",
-                        previewFont: NSFont.systemFont(
-                            ofSize: AppearanceSettings.candidateFontSize,
-                            weight: .regular),
-                        isSelected: settings.fontFamilyName == nil
+                        rowID: row.id,
+                        title: row.title,
+                        subtitle: row.subtitle,
+                        previewImage: row.previewImage,
+                        isSelected: settings.fontFamilyName == row.familyName
                     ) {
-                        settings.fontFamilyName = nil
+                        settings.fontFamilyName = row.familyName
                     }
+                    .equatable()
+                    .listRowInsets(EdgeInsets(top: 1, leading: 4, bottom: 1, trailing: 4))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
-
-                ForEach(filteredFonts) { option in
-                    FontOptionRow(
-                        title: option.displayName,
-                        subtitle: option.displayName == option.familyName ? nil : option.familyName,
-                        previewFont: fontStore.previewFont(for: option.familyName),
-                        isSelected: settings.fontFamilyName == option.familyName
-                    ) {
-                        settings.fontFamilyName = option.familyName
-                    }
-                }
-
-                if !fontStore.isLoading && !showSystemFontRow && filteredFonts.isEmpty {
-                    Text("没有匹配的中文字体")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .environment(\.defaultMinListRowHeight, 40)
             }
-            .padding(4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
@@ -380,6 +392,7 @@ private struct AppearanceSettingsView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - 底部栏
@@ -583,12 +596,21 @@ private struct ColorSchemeCard: View {
 
 // MARK: - 字体列表行
 
-private struct FontOptionRow: View {
+private struct FontOptionRow: View, Equatable {
+    let rowID: String
     let title: String
     let subtitle: String?
-    let previewFont: NSFont
+    let previewImage: CGImage?
     let isSelected: Bool
     let onSelect: () -> Void
+
+    nonisolated static func == (lhs: FontOptionRow, rhs: FontOptionRow) -> Bool {
+        lhs.rowID == rhs.rowID
+            && lhs.title == rhs.title
+            && lhs.subtitle == rhs.subtitle
+            && lhs.isSelected == rhs.isSelected
+            && lhs.previewImage === rhs.previewImage
+    }
 
     var body: some View {
         Button(action: onSelect) {
@@ -609,10 +631,16 @@ private struct FontOptionRow: View {
 
                 Spacer(minLength: 8)
 
-                Text("文山输入法")
-                    .font(Font(previewFont))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                if let previewImage {
+                    Image(decorative: previewImage, scale: ChineseFontCatalog.previewScale)
+                        .renderingMode(.template)
+                        .foregroundStyle(.primary)
+                } else {
+                    Text(ChineseFontCatalog.previewSampleText)
+                        .font(.system(size: AppearanceSettings.candidateFontSize))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
 
                 Image(systemName: "checkmark")
                     .font(.caption.weight(.semibold))
@@ -621,7 +649,7 @@ private struct FontOptionRow: View {
                     .frame(width: 14)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .frame(height: 38)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)

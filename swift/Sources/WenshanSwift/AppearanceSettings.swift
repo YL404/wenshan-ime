@@ -268,16 +268,30 @@ struct CandidatePalette {
     let previewSurfaceColor: NSColor
 }
 
-/// 经 CoreText 字形表验证支持常用简体中文的设备字族。
+/// 经 CoreText 字形表验证支持常用简体中文的设备字族，并附带后台预渲染的 2x 模板预览图，
+/// 避免列表滚动时在主线程同步加载字体与光栅化字形导致掉帧。
 struct ChineseFontOption: Identifiable, Hashable, Sendable {
     let familyName: String
     let displayName: String
+    let previewImage: CGImage?
 
     var id: String { familyName }
+
+    static func == (lhs: ChineseFontOption, rhs: ChineseFontOption) -> Bool {
+        lhs.familyName == rhs.familyName && lhs.displayName == rhs.displayName
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(familyName)
+        hasher.combine(displayName)
+    }
 }
 
 /// 枚举并过滤本机支持中文的字族，以及解析指定字族的常规/选中字重。
 enum ChineseFontCatalog {
+    static let previewSampleText = "文山输入法"
+    static let previewScale: CGFloat = 2.0
+
     /// 覆盖高频常用且互不重复的简体汉字（含简体特有字以过滤缺简体字的纯日/韩文字体）。
     /// 直接查询字族自身 cmap（不走系统回退），避免误杀元数据不完整的开源中文字体。
     private static let probeUTF16: [UniChar] = Array("文山输入法中一是不了人在有国电".utf16)
@@ -294,11 +308,14 @@ enum ChineseFontCatalog {
         "Wingdings 3",
     ]
 
-    /// 线程安全扫描本机可用字族，可在后台并发线程执行。
+    /// 线程安全扫描本机可用字族并离屏预渲染预览图，可在后台线程顺序执行。
     nonisolated static func loadAvailableChineseFonts() -> [ChineseFontOption] {
         guard let rawNames = CTFontManagerCopyAvailableFontFamilyNames() as? [String] else {
             return []
         }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let blackColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, 1])
 
         var seen = Set<String>()
         var options: [ChineseFontOption] = []
@@ -318,7 +335,18 @@ enum ChineseFontCatalog {
             let displayName =
                 (CTFontCopyLocalizedName(font, kCTFontFamilyNameKey, nil) as String?)
                 ?? family
-            options.append(ChineseFontOption(familyName: family, displayName: displayName))
+            let previewImage = renderPreviewImage(
+                for: font,
+                colorSpace: colorSpace,
+                blackColor: blackColor
+            )
+            options.append(
+                ChineseFontOption(
+                    familyName: family,
+                    displayName: displayName,
+                    previewImage: previewImage
+                )
+            )
         }
 
         options.sort { lhs, rhs in
@@ -327,6 +355,65 @@ enum ChineseFontCatalog {
             return lhs.familyName.localizedStandardCompare(rhs.familyName) == .orderedAscending
         }
         return options
+    }
+
+    /// 为系统默认候选字体生成与列表项同规格的 2x 模板预览图。
+    nonisolated static func renderSystemPreviewImage(size: CGFloat) -> CGImage? {
+        let font = CTFontCreateUIFontForLanguage(.system, size, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let blackColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, 1])
+        return renderPreviewImage(for: font, colorSpace: colorSpace, blackColor: blackColor)
+    }
+
+    nonisolated private static func renderPreviewImage(
+        for font: CTFont,
+        colorSpace: CGColorSpace,
+        blackColor: CGColor?
+    ) -> CGImage? {
+        guard let blackColor else { return nil }
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: blackColor,
+        ]
+        guard let attributed = CFAttributedStringCreate(
+            kCFAllocatorDefault,
+            previewSampleText as CFString,
+            attrs as CFDictionary
+        ) else { return nil }
+
+        let line = CTLineCreateWithAttributedString(attributed)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let rawWidth = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+        guard rawWidth.isFinite, ascent.isFinite, descent.isFinite, rawWidth > 0 else {
+            return nil
+        }
+
+        let logicalWidth = ceil(rawWidth) + 2
+        let logicalHeight = ceil(ascent + descent) + 4
+        let pixelWidth = max(1, Int(ceil(logicalWidth * previewScale)))
+        let pixelHeight = max(1, Int(ceil(logicalHeight * previewScale)))
+        let bitmapInfo =
+            CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelWidth * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        ctx.scaleBy(x: previewScale, y: previewScale)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldSmoothFonts(false)
+        ctx.textPosition = CGPoint(x: 1, y: ceil(descent) + 2)
+        CTLineDraw(line, ctx)
+        return ctx.makeImage()
     }
 
     /// 仅按字族名直接构造 CTFont，并校验返回字体确实属于该字族（避免回退到默认字体）。
