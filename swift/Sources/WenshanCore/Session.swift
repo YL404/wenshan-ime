@@ -52,6 +52,7 @@ public final class Session {
     var fullWidth = true
     var punctAlt = [Bool](repeating: false, count: 128)
     var lookbehind: (() -> Unicode.Scalar?)?
+    var contextBefore: (() -> String)?
     /// 当前缓冲是不是从 Shift+大写字母开始的英文段。英文查询和大小写推导
     /// 都看它；普通拼音输入不查英文词表，避免中文候选被英文刷屏。
     var englishRun = false
@@ -87,6 +88,12 @@ public final class Session {
     /// 要不要补空格。不设置或返回 nil 时当作前面没有字符。
     public func setLookbehind(_ fn: @escaping () -> Unicode.Scalar?) {
         lookbehind = fn
+    }
+
+    /// 设置「读光标前一段正文（最多 64 字）」的钩子，仅在每轮新组合开头读一次，
+    /// 供组句首段衔接与前文重现加权使用。
+    public func setContextBefore(_ fn: @escaping () -> String) {
+        contextBefore = fn
     }
 
     /// 设置「读光标后一个字符」的钩子，只在成对标点跨过时用。
@@ -170,7 +177,15 @@ public final class Session {
         guard mode == .chinese, let eng else { return result("", false) }
         if eng.buffer.isEmpty {
             englishRun = false
-            eng.afterDigit = digitBefore("")
+            if let ctx = syncSurroundingContext() {
+                if let r = ctx.unicodeScalars.last, r.value < 0x80 {
+                    eng.afterDigit = isASCIIDigit(UInt8(r.value))
+                } else {
+                    eng.afterDigit = false
+                }
+            } else {
+                eng.afterDigit = digitBefore("")
+            }
         }
         var c = ch
         if !englishRun, c >= UInt8(ascii: "A"), c <= UInt8(ascii: "Z") {
@@ -195,12 +210,24 @@ public final class Session {
         if mode != .chinese {
             return direct(String(decoding: [c], as: UTF8.self))
         }
-        guard let eng, eng.type(c) else { return result("", false) }
+        guard let eng else { return result("", false) }
+        if eng.buffer.isEmpty {
+            _ = syncSurroundingContext()
+        }
+        guard eng.type(c) else { return result("", false) }
         englishRun = true
         eng.englishQuery = true
         lastASCIIDirect = nil
         lastCJKPunct = nil
         return result("", true)
+    }
+
+    @discardableResult
+    private func syncSurroundingContext() -> String? {
+        guard let eng, let contextBefore else { return nil }
+        let text = contextBefore()
+        eng.setSurroundingContext(text)
+        return text
     }
 
     /// 直接插入一段固定文本（iOS 的英文字母、数字键、符号页）。组合中的候选
@@ -514,7 +541,10 @@ public final class Session {
         if !pending.isEmpty {
             return pending.unicodeScalars.last
         }
-        return lookbehind?()
+        if let lookbehind {
+            return lookbehind()
+        }
+        return contextBefore?().unicodeScalars.last
     }
 
     /// 光标前一个字符的类别，用于判断要不要补空格。

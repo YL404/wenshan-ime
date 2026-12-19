@@ -54,7 +54,10 @@ public final class Engine {
     }
 
     /// 挂上用户词频表，之后选词会累计、候选会按使用习惯重排。
-    public func setFreq(_ f: Freq) { freq = f }
+    public func setFreq(_ f: Freq) {
+        freq = f
+        composeCache.clear()
+    }
 
     /// 挂上自造词表，并清理历史遗留的不合法条目。
     public func setUserDict(_ u: UserDict) {
@@ -139,6 +142,10 @@ public final class Engine {
     public var englishQuery = false
     /// 当前输入前一个字符是否为数字（供单字量词提权）。
     public var afterDigit = false
+    /// 光标前正文快照（最多 64 槽位），用于组句首段衔接与前文重现加权。
+    var surroundingContext = SurroundingContext.empty
+    /// 组句前缀增量 DP 缓存。
+    let composeCache = ComposeCache()
     /// 当前全小写缓冲同时命中了竞争中文词和精确英文词时记录该缓冲，
     /// 选词时写入中英偏好供后续自动反超。
     var competitiveEnglishBuf: String?
@@ -245,9 +252,20 @@ public final class Engine {
         return aligned * lateralFactor * 6.0
     }
 
+    /// 设置光标前正文上下文（用于句首衔接和前文重现加权）。仅在内容变化时重建快照。
+    public func setSurroundingContext(_ text: String) {
+        let next = SurroundingContext(text: text)
+        guard next != surroundingContext else { return }
+        surroundingContext = next
+        composeCache.clear()
+    }
+
     /// 词频、自造词、短语或热区校准文件被别的进程改过或删掉时重新读盘。
     public func reloadIfChangedOnDisk() {
-        if let f = freq, f.changedOnDisk { freq = Freq.load(f.path) }
+        if let f = freq, f.changedOnDisk {
+            freq = Freq.load(f.path)
+            composeCache.clear()
+        }
         if let u = user, u.changedOnDisk {
             let loaded = UserDict.load(u.path)
             loaded.pruneInvalidEntries()
@@ -363,11 +381,14 @@ public final class Engine {
         sessionCode.removeAll(keepingCapacity: true)
         sessionSteps = 0
         sessionValid = true
+        composeCache.clear()
     }
 
     /// 清空上下文与待撤销快照（输入标点或切换输入框时调用）。
     public func clearContext() {
         freq?.clearContext()
+        surroundingContext = .empty
+        composeCache.clear()
         lastCommit = nil
     }
 
@@ -513,6 +534,10 @@ public final class Engine {
         }
         buf.removeFirst(used)
         bufTouchPoints.removeFirst(min(used, bufTouchPoints.count))
+        composeCache.clear()
+        if !buf.isEmpty && !text.isEmpty {
+            surroundingContext = SurroundingContext(text: surroundingContext.rawText + text)
+        }
         if buf.isEmpty {
             if singles >= 2 && pickedCode.count >= 4 {
                 let code = umlautVariant(pickedCode) ?? pickedCode
@@ -1030,12 +1055,23 @@ public final class Engine {
         return cands
     }
 
-    func collectDict(_ code: [UInt8], _ limit: Int, _ cands: [Candidate]) -> [Candidate] {
+    func collectDict(
+        _ code: [UInt8], _ limit: Int, _ cands: [Candidate],
+        useComposeCache: Bool = true
+    ) -> [Candidate] {
         var cands = cands
         guard let dict, code.count >= 2 else { return cands }
         cands = mergeCandidates(
-            cands, dict.lookup(code, limit: limit, freq: freq, afterDigit: afterDigit), limit)
-        for c in dict.compose(code, limit: limit, freq: freq) {
+            cands,
+            dict.lookup(
+                code, limit: limit, freq: freq, afterDigit: afterDigit,
+                surrounding: surroundingContext),
+            limit)
+        for c in dict.compose(
+            code, limit: limit, freq: freq,
+            surrounding: surroundingContext,
+            cache: useComposeCache ? composeCache : nil)
+        {
             cands = insertCandidate(cands, c, limit)
         }
         return cands
@@ -1058,9 +1094,9 @@ public final class Engine {
             let prefix = Array(buf[0..<splitAt])
             guard let prefixText = mixedPrefix(prefix) else { continue }
             let tail = Array(buf[splitAt..<buf.count])
-            var chinese = collectDict(tail, limit, [])
+            var chinese = collectDict(tail, limit, [], useComposeCache: false)
             if let alt = umlautVariant(tail) {
-                chinese = collectDict(alt, limit, chinese)
+                chinese = collectDict(alt, limit, chinese, useComposeCache: false)
             }
             for c in chinese {
                 let text = prefixText + " " + c.text

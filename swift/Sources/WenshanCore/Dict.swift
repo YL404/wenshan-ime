@@ -43,7 +43,15 @@ let composeScoreOffset = 100.0
 let composeScoreScale = 10_000.0
 /// 组句静态二元搭配的最高对数加权。
 let composeStaticBigramBoost = 5.0
-let composeBeamWidth = 2
+/// 组句每个音节位置保留的 Beam 宽度（无调双拼同音多，过窄会提前剪掉需后续搭配救场的词）。
+let composeBeamWidth = 6
+/// 相对同位置最高分的前驱剪枝分差窗口（单位：log 权重）。
+let composeBeamGap = 14.0
+/// 每条词格边最多保留并竞争入格的同音写法数。
+let composeMaxAltsPerEdge = 3
+/// 奇数尾声母试探时每个起点最多扩展的前驱数与单边扫描条数，避免 26 韵母试探拖慢热路径。
+let composeOddMaxPrev = 2
+let composeOddScanLimit = 4
 /// 数字后面输入量词时的层内提权。
 let classifierBoost: Int64 = 20_000_000
 let classifiers: Set<String> = [
@@ -136,6 +144,7 @@ public func bigramHash(_ left: String, _ right: String) -> UInt64 {
 struct AltText {
     var text: String
     var weight: UInt32
+    var isVirtual: Bool = false
 }
 
 // 候选分六层：编码刚好用完缓冲的最优先（打 ni 给「你」，打 nihk 给「你好」），
@@ -257,6 +266,30 @@ func decode(_ p: UnsafeRawBufferPointer, _ off: Int, _ len: Int) -> String {
     String(decoding: p[off..<(off + len)], as: UTF8.self)
 }
 
+/// 若 UTF-8 切片恰好是单个 Unicode 标量，返回其标量值；否则返回 0。零分配。
+@inline(__always)
+func decodeSingleUTF8Scalar(_ p: UnsafeRawBufferPointer, _ off: Int, _ len: Int) -> UInt32 {
+    guard len > 0 else { return 0 }
+    let b0 = p[off]
+    if b0 < 0x80 {
+        return len == 1 ? UInt32(b0) : 0
+    } else if b0 < 0xE0 {
+        guard len == 2 else { return 0 }
+        return (UInt32(b0 & 0x1F) << 6) | UInt32(p[off + 1] & 0x3F)
+    } else if b0 < 0xF0 {
+        guard len == 3 else { return 0 }
+        return (UInt32(b0 & 0x0F) << 12)
+            | (UInt32(p[off + 1] & 0x3F) << 6)
+            | UInt32(p[off + 2] & 0x3F)
+    } else {
+        guard len == 4 else { return 0 }
+        return (UInt32(b0 & 0x07) << 18)
+            | (UInt32(p[off + 1] & 0x3F) << 12)
+            | (UInt32(p[off + 2] & 0x3F) << 6)
+            | UInt32(p[off + 3] & 0x3F)
+    }
+}
+
 /// 映射到内存的词表，只读。持有 Data，查询时临时取字节指针，不做拷贝。
 public struct Dict: Sendable {
     let data: Data
@@ -376,6 +409,13 @@ extension Dict {
     public func lookup(
         _ buf: [UInt8], limit: Int, freq: Freq?, afterDigit: Bool = false
     ) -> [Candidate] {
+        lookup(buf, limit: limit, freq: freq, afterDigit: afterDigit, surrounding: .empty)
+    }
+
+    func lookup(
+        _ buf: [UInt8], limit: Int, freq: Freq?, afterDigit: Bool = false,
+        surrounding: SurroundingContext
+    ) -> [Candidate] {
         guard buf.count >= 2, limit > 0, n > 0 else { return [] }
         let now = Date.timeIntervalSinceReferenceDate
         let maxFreqBoost = freq?.maxBoost(now: now) ?? 0
@@ -387,13 +427,15 @@ extension Dict {
                 while l < p.count {
                     best = exactInto(
                         raw, best, UnsafeBufferPointer(rebasing: p[0..<l]), p.count, limit, freq,
-                        maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit)
+                        maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit,
+                        surrounding: surrounding)
                     l += 2
                 }
                 // 整个缓冲：前缀匹配，含还没打完的长词。
                 return prefixInto(
                     raw, best, p, limit, freq,
-                    maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit)
+                    maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit,
+                    surrounding: surrounding)
             }
         }
     }
@@ -402,7 +444,8 @@ extension Dict {
         _ raw: UnsafeRawBufferPointer, _ best: [Candidate],
         _ prefix: UnsafeBufferPointer<UInt8>, _ limit: Int, _ f: Freq?,
         maxFreqBoost: Int64, now: TimeInterval,
-        afterDigit: Bool = false
+        afterDigit: Bool = false,
+        surrounding: SurroundingContext = .empty
     ) -> [Candidate] {
         var best = best
         var scanned = 0
@@ -414,7 +457,8 @@ extension Dict {
             best = offer(
                 raw, best, i, codeLen,
                 lookupScore(weight(raw, i), codeLen, prefix.count), prefix.count, limit, f,
-                maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit)
+                maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit,
+                surrounding: surrounding)
             i += 1
         }
         return best
@@ -424,7 +468,8 @@ extension Dict {
         _ raw: UnsafeRawBufferPointer, _ best: [Candidate],
         _ code: UnsafeBufferPointer<UInt8>, _ bufLen: Int, _ limit: Int, _ f: Freq?,
         maxFreqBoost: Int64, now: TimeInterval,
-        afterDigit: Bool = false
+        afterDigit: Bool = false,
+        surrounding: SurroundingContext = .empty
     ) -> [Candidate] {
         var best = best
         var i = lowerBound(raw, code)
@@ -433,7 +478,8 @@ extension Dict {
             best = offer(
                 raw, best, i, code.count,
                 lookupScore(weight(raw, i), code.count, bufLen), bufLen, limit, f,
-                maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit)
+                maxFreqBoost: maxFreqBoost, now: now, afterDigit: afterDigit,
+                surrounding: surrounding)
             i += 1
         }
         return best
@@ -446,9 +492,12 @@ extension Dict {
         _ raw: UnsafeRawBufferPointer, _ best: [Candidate], _ i: Int, _ codeLen: Int,
         _ base: Int64, _ bufLen: Int, _ limit: Int, _ f: Freq?,
         maxFreqBoost: Int64, now: TimeInterval,
-        afterDigit: Bool = false
+        afterDigit: Bool = false,
+        surrounding: SurroundingContext = .empty
     ) -> [Candidate] {
-        let extraCeiling: Int64 = afterDigit && codeLen == 2 ? classifierBoost : 0
+        let canRecurrence = surrounding.hasRecurrence && codeLen == bufLen && codeLen >= 4
+        let extraCeiling: Int64 = (afterDigit && codeLen == 2 ? classifierBoost : 0)
+            + (canRecurrence ? lookupRecurrenceWordBoost : 0)
         if !admits(best, limit, base + maxFreqBoost + extraCeiling, codeLen) {
             return best
         }
@@ -466,7 +515,10 @@ extension Dict {
             adjusted = base
         }
         let canBeClassifier = afterDigit && codeLen == 2 && runes == 1
-        if !admits(best, limit, adjusted + maxFreqBoost + (canBeClassifier ? classifierBoost : 0), codeLen) {
+        let canBeRecurrenceWord = canRecurrence && !aux && runes >= 2
+        let exactCeiling: Int64 = (canBeClassifier ? classifierBoost : 0)
+            + (canBeRecurrenceWord ? lookupRecurrenceWordBoost : 0)
+        if !admits(best, limit, adjusted + maxFreqBoost + exactCeiling, codeLen) {
             return best
         }
         guard GlyphSupport.canRenderUTF8(raw, off, len) else {
@@ -475,8 +527,10 @@ extension Dict {
         let text = decode(raw, off, len)
         let digitBonus: Int64 = (canBeClassifier && classifiers.contains(text))
             ? classifierBoost : 0
+        let recurrenceBonus: Int64 = (canBeRecurrenceWord && surrounding.matchesFullRecurrence(text))
+            ? lookupRecurrenceWordBoost : 0
         if maxFreqBoost == 0 {
-            let score = adjusted + digitBonus
+            let score = adjusted + digitBonus + recurrenceBonus
             if !admits(best, limit, score, codeLen) {
                 return best
             }
@@ -486,7 +540,8 @@ extension Dict {
         }
         let (codeOff, _) = codeRange(raw, i)
         let codeStr = decode(raw, codeOff, codeLen)
-        let score = adjusted + digitBonus + (f?.boost(text, code: codeStr, now: now) ?? 0)
+        let score = adjusted + digitBonus + recurrenceBonus
+            + (f?.boost(text, code: codeStr, now: now) ?? 0)
         if !admits(best, limit, score, codeLen) {
             return best
         }
@@ -607,21 +662,176 @@ extension Dict {
     }
 
     /// 编码恰好等于 code 的前 n 种真实词写法，权重从高到低。
-    func exactAlts(_ raw: UnsafeRawBufferPointer, _ code: [UInt8], _ limit: Int) -> [AltText] {
-        code.withUnsafeBufferPointer { p in
-            var out: [AltText] = []
-            var i = lowerBound(raw, p)
-            while i < self.n && out.count < limit {
-                guard codeEquals(raw, i, p) else { break }
-                if !isAuxEntry(raw, i) {
-                    let (off, len) = textRange(raw, i)
+    /// 若提供了 extraTexts（用户记忆词）或 extraScalars（前文单字位图），会把落在前 n 之外的匹配条目也补入。
+    func exactAlts(
+        _ raw: UnsafeRawBufferPointer, _ code: UnsafeBufferPointer<UInt8>, _ limit: Int,
+        extraTexts: Set<String>? = nil,
+        extraScalars: [UInt32: UInt64]? = nil
+    ) -> [AltText] {
+        var out: [AltText] = []
+        out.reserveCapacity(limit)
+        var foundTexts: Set<String> = []
+        var remainingTexts = extraTexts?.count ?? 0
+        let wantScalars = code.count == 2 && extraScalars != nil && !(extraScalars!.isEmpty)
+        var i = lowerBound(raw, code)
+        while i < self.n {
+            guard codeEquals(raw, i, code) else { break }
+            if !isAuxEntry(raw, i) {
+                let (off, len) = textRange(raw, i)
+                if out.count < limit {
                     if GlyphSupport.canRenderUTF8(raw, off, len) {
-                        out.append(AltText(text: decode(raw, off, len), weight: weight(raw, i)))
+                        let text = decode(raw, off, len)
+                        out.append(AltText(text: text, weight: weight(raw, i)))
+                        if let extraTexts, extraTexts.contains(text), foundTexts.insert(text).inserted {
+                            remainingTexts -= 1
+                        }
                     }
+                } else if remainingTexts > 0 || wantScalars {
+                    if wantScalars && remainingTexts == 0 {
+                        // 快速路径：零分配解码单标量，只对命中前文的字再做可渲染校验与 String 构造。
+                        let scalar = decodeSingleUTF8Scalar(raw, off, len)
+                        if scalar != 0, extraScalars?[scalar] != nil,
+                           GlyphSupport.canRenderUTF8(raw, off, len)
+                        {
+                            out.append(AltText(text: decode(raw, off, len), weight: weight(raw, i)))
+                        }
+                    } else if GlyphSupport.canRenderUTF8(raw, off, len) {
+                        let text = decode(raw, off, len)
+                        var admit = false
+                        if let extraTexts, extraTexts.contains(text), foundTexts.insert(text).inserted {
+                            remainingTexts -= 1
+                            admit = true
+                        } else if wantScalars {
+                            let scalar = decodeSingleUTF8Scalar(raw, off, len)
+                            if scalar != 0, extraScalars?[scalar] != nil {
+                                admit = true
+                            }
+                        }
+                        if admit {
+                            out.append(AltText(text: text, weight: weight(raw, i)))
+                        }
+                    }
+                } else {
+                    break
                 }
-                i += 1
             }
-            return out
+            i += 1
+        }
+        return out
+    }
+
+    func exactAlts(
+        _ raw: UnsafeRawBufferPointer, _ code: [UInt8], _ limit: Int,
+        extraTexts: Set<String>? = nil,
+        extraScalars: [UInt32: UInt64]? = nil
+    ) -> [AltText] {
+        code.withUnsafeBufferPointer {
+            exactAlts(raw, $0, limit, extraTexts: extraTexts, extraScalars: extraScalars)
+        }
+    }
+
+    /// 计算单个两键音节在前文 64 槽位中的命中位图（零 String 分配，每个新音节只算一次并缓存）。
+    func syllableRecurrenceMask(
+        _ raw: UnsafeRawBufferPointer, _ code: UnsafeBufferPointer<UInt8>,
+        _ surrounding: SurroundingContext
+    ) -> UInt64 {
+        guard code.count == 2, !surrounding.charBitmasks.isEmpty else { return 0 }
+        var mask: UInt64 = 0
+        var i = lowerBound(raw, code)
+        while i < self.n {
+            guard codeEquals(raw, i, code) else { break }
+            if !isAuxEntry(raw, i) {
+                let (off, len) = textRange(raw, i)
+                let scalar = decodeSingleUTF8Scalar(raw, off, len)
+                if scalar != 0, let m = surrounding.charBitmasks[scalar] {
+                    mask |= m
+                }
+            }
+            i += 1
+        }
+        return mask
+    }
+}
+
+/// 组句词格中某一音节结束位置的单个 Beam 状态。
+struct ComposeBeamState {
+    var score: Double
+    var edgeGain: Double
+    var prevIdx: Int
+    var prevBeam: Int
+    var segs: Int
+    var alt: AltText
+    var code: String
+    var lastChar: String
+    var lastScalar: UInt32
+    var prevLastChar: String?
+    var prevLastScalar: UInt32
+    var prevWord: String?
+    var lastFinal: UInt8
+}
+
+/// 组句前缀增量 DP 缓存。保留最多 2 个槽位，兼容主缓冲与 j/q/x/y+v 变体并查而不互踩。
+final class ComposeCache {
+    struct Slot {
+        var code: [UInt8] = []
+        var beams: [[ComposeBeamState]] = []
+        var syllableMasks: [UInt64] = []
+        var freqVersion: UInt64 = 0
+        var activeFreqCtx: String = ""
+        var surroundingRaw: String = ""
+    }
+
+    private var slots: [Slot] = []
+
+    func clear() {
+        slots.removeAll(keepingCapacity: true)
+    }
+
+    /// 查找与当前编码共享最长完整音节前缀且上下文版本一致的槽位。
+    func match(
+        code: UnsafeBufferPointer<UInt8>,
+        syls: Int,
+        freqVersion: UInt64,
+        activeFreqCtx: String,
+        surroundingRaw: String
+    ) -> (slotIndex: Int, commonSyls: Int)? {
+        var bestIdx = -1
+        var bestCommon = 0
+        for (idx, slot) in slots.enumerated() {
+            guard slot.freqVersion == freqVersion,
+                  slot.activeFreqCtx == activeFreqCtx,
+                  slot.surroundingRaw == surroundingRaw
+            else { continue }
+            let limitSyls = min(syls, slot.code.count / 2)
+            var common = 0
+            while common < limitSyls
+                && slot.code[common * 2] == code[common * 2]
+                && slot.code[common * 2 + 1] == code[common * 2 + 1]
+            {
+                common += 1
+            }
+            if common > bestCommon {
+                bestCommon = common
+                bestIdx = idx
+            }
+        }
+        return bestIdx >= 0 ? (bestIdx, bestCommon) : nil
+    }
+
+    func slot(at index: Int) -> Slot {
+        slots[index]
+    }
+
+    func store(_ slot: Slot, replacing index: Int?) {
+        if let index, slots.indices.contains(index) {
+            slots[index] = slot
+            return
+        }
+        if slots.count < 2 {
+            slots.append(slot)
+        } else {
+            slots[0] = slots[1]
+            slots[1] = slot
         }
     }
 }
@@ -629,48 +839,101 @@ extension Dict {
 /// 把整个缓冲切成若干词，返回若干种拼法（最优的一种加上逐段换同音词的变体）。
 public extension Dict {
     func compose(_ buf: [UInt8], limit: Int, freq: Freq?) -> [Candidate] {
-        guard buf.count >= 4, n > 0, limit > 0 else { return [] }
-        return data.withUnsafeBytes { raw in
-            buf.withUnsafeBufferPointer { p in
-                composeRaw(raw, p, limit, freq)
-            }
-        }
+        compose(buf, limit: limit, freq: freq, surrounding: .empty, cache: nil)
     }
 }
 
 extension Dict {
+    func compose(
+        _ buf: [UInt8], limit: Int, freq: Freq?,
+        surrounding: SurroundingContext, cache: ComposeCache?
+    ) -> [Candidate] {
+        guard buf.count >= 4, n > 0, limit > 0 else { return [] }
+        return data.withUnsafeBytes { raw in
+            buf.withUnsafeBufferPointer { p in
+                composeRaw(raw, p, limit, freq, surrounding: surrounding, cache: cache)
+            }
+        }
+    }
+
     func composeRaw(
         _ raw: UnsafeRawBufferPointer, _ p: UnsafeBufferPointer<UInt8>,
-        _ limit: Int, _ freq: Freq?
+        _ limit: Int, _ freq: Freq?,
+        surrounding: SurroundingContext = .empty,
+        cache: ComposeCache? = nil
     ) -> [Candidate] {
         let odd = p.count % 2 == 1
         let syls = p.count / 2
         let total = odd ? syls + 1 : syls
-        struct BeamState {
-            var score: Double
-            var prevIdx: Int
-            var prevBeam: Int
-            var segs: Int
-            var alt: AltText
-            var code: String
-            var lastChar: String
-            var prevLastChar: String?
-            var prevWord: String?
-            var lastFinal: UInt8
+        var beams = [[ComposeBeamState]](repeating: [], count: total + 1)
+
+        let activeFreqCtx = freq?.activeContext() ?? ""
+        let freqVersion = freq?.version ?? 0
+        let initialLastChar: String?
+        let initialLastScalar: UInt32
+        if !surrounding.tailLastChar.isEmpty {
+            initialLastChar = surrounding.tailLastChar
+            initialLastScalar = surrounding.tailLastScalar
+        } else if !activeFreqCtx.isEmpty {
+            initialLastChar = activeFreqCtx
+            initialLastScalar = activeFreqCtx.unicodeScalars.last?.value ?? 0
+        } else {
+            initialLastChar = nil
+            initialLastScalar = 0
         }
-        var beams = [[BeamState]](repeating: [], count: total + 1)
-        let activeCtx = freq?.activeContext()
-        let initialCtx = (activeCtx?.isEmpty ?? true) ? nil : activeCtx
-        beams[0] = [
-            BeamState(
-                score: 0, prevIdx: -1, prevBeam: -1, segs: 0,
-                alt: AltText(text: "", weight: 0), code: "",
-                lastChar: "", prevLastChar: nil, prevWord: nil, lastFinal: 0)
-        ]
 
-        let scanPerEdge = (freq == nil && bigramCount == 0) ? 1 : altPerSegment
+        var syllableMasks = [UInt64](repeating: 0, count: syls)
+        var commonSyls = 0
+        var matchedSlot: Int?
+        if let cache,
+           let hit = cache.match(
+               code: p, syls: syls,
+               freqVersion: freqVersion,
+               activeFreqCtx: activeFreqCtx,
+               surroundingRaw: surrounding.rawText)
+        {
+            let slot = cache.slot(at: hit.slotIndex)
+            commonSyls = hit.commonSyls
+            matchedSlot = hit.slotIndex
+            for k in 0...commonSyls {
+                beams[k] = slot.beams[k]
+            }
+            if surrounding.hasRecurrence {
+                for k in 0..<commonSyls {
+                    syllableMasks[k] = slot.syllableMasks[k]
+                }
+            }
+        }
+        if beams[0].isEmpty {
+            beams[0] = [
+                ComposeBeamState(
+                    score: 0, edgeGain: 0, prevIdx: -1, prevBeam: -1, segs: 0,
+                    alt: AltText(text: "", weight: 0), code: "",
+                    lastChar: "", lastScalar: 0,
+                    prevLastChar: nil, prevLastScalar: 0, prevWord: nil, lastFinal: 0)
+            ]
+        }
+        if surrounding.hasRecurrence, commonSyls < syls {
+            for k in commonSyls..<syls {
+                syllableMasks[k] = syllableRecurrenceMask(
+                    raw, UnsafeBufferPointer(rebasing: p[(k * 2)..<(k * 2 + 2)]), surrounding)
+            }
+        }
 
-        func insertBeam(_ to: Int, _ candidate: BeamState) {
+        let scanPerEdge = (freq == nil && bigramCount == 0 && !surrounding.hasRecurrence)
+            ? 1 : altPerSegment
+
+        func openingStaticBigramBoost(_ right: String) -> Double {
+            guard bigramCount > 0, !surrounding.tailWords.isEmpty else { return 0 }
+            var best = 0.0
+            for left in surrounding.tailWords {
+                let b = staticBigramBoost(raw, left, right)
+                if b > best { best = b }
+            }
+            return best
+        }
+
+        func insertBeam(_ to: Int, _ candidate: ComposeBeamState) {
             var list = beams[to]
             if let sameIdx = list.firstIndex(where: { $0.alt.text == candidate.alt.text }) {
                 if candidate.score > list[sameIdx].score {
@@ -678,6 +941,9 @@ extension Dict {
                     list.sort { $0.score > $1.score }
                     beams[to] = list
                 }
+                return
+            }
+            if list.count == composeBeamWidth, candidate.score <= list[list.count - 1].score {
                 return
             }
             list.append(candidate)
@@ -688,95 +954,155 @@ extension Dict {
             beams[to] = list
         }
 
-        func edge(_ from: Int, _ to: Int, _ code: [UInt8], _ final: UInt8?) {
-            guard !beams[from].isEmpty else { return }
-            let alts = exactAlts(raw, code, scanPerEdge)
+        func edge(
+            _ from: Int, _ to: Int, _ code: UnsafeBufferPointer<UInt8>, _ final: UInt8?
+        ) {
+            let prevList = beams[from]
+            guard !prevList.isEmpty else { return }
+            let isOddProbe = final != nil
+            let limitForEdge = isOddProbe ? min(scanPerEdge, composeOddScanLimit) : scanPerEdge
+            // 仅在存在用户词表时预先构造 codeStr 查用户词；空 freq 时等到确认命中词条再构造。
+            let preCodeStr: String? = (freq != nil && !(freq!.codeWords.isEmpty))
+                ? String(decoding: code, as: UTF8.self) : nil
+            let extraTexts = preCodeStr.flatMap { freq?.preferredWords(forCode: $0) }
+            let extraScalars = (!isOddProbe && to - from == 1 && surrounding.hasRecurrence)
+                ? surrounding.charBitmasks : nil
+            var alts = exactAlts(
+                raw, code, limitForEdge, extraTexts: extraTexts, extraScalars: extraScalars)
+
+            // 2–3 字完整音节边上，用前文位图 O(L) 补出词库外的前文连续重现片段（如专名/术语）。
+            if !isOddProbe && surrounding.hasRecurrence && to - from >= 2 && to - from <= 3 {
+                let virtualWeight = (to - from == 2)
+                    ? composeRecurrenceVirtual2Weight : composeRecurrenceVirtual3Weight
+                let virtuals = surrounding.virtualWords(
+                    syllableMasks: syllableMasks, from: from, to: to)
+                for vw in virtuals where !alts.contains(where: { $0.text == vw }) {
+                    alts.append(
+                        AltText(text: vw, weight: virtualWeight, isVirtual: true))
+                }
+            }
             guard !alts.isEmpty else { return }
-            let codeStr = String(decoding: code, as: UTF8.self)
+
+            let codeStr = preCodeStr ?? String(decoding: code, as: UTF8.self)
             let charPenalty = (to - from == 1) ? singleCharPenalty : 0.0
-            for (bIdx, prevState) in beams[from].enumerated() {
-                let previousLast = from == 0 ? initialCtx : prevState.lastChar
+            let floorScore = prevList[0].score - composeBeamGap
+            let maxPrev = isOddProbe ? min(prevList.count, composeOddMaxPrev) : prevList.count
+
+            // 预计算与前驱无关的词本身基础分（log 词频 + 用户编码词频）。
+            var baseGains = [Double]()
+            baseGains.reserveCapacity(alts.count)
+            for alt in alts {
+                baseGains.append(
+                    log(Double(alt.weight) + 1)
+                        + (freq?.wordLogBoost(alt.text, code: codeStr) ?? 0))
+            }
+
+            let keepCount = isOddProbe ? 1 : min(composeMaxAltsPerEdge, alts.count)
+            for bIdx in 0..<maxPrev {
+                let prevState = prevList[bIdx]
+                if bIdx > 0 && prevState.score < floorScore { break }
+                let previousLast = from == 0 ? initialLastChar : prevState.lastChar
+                let previousScalar = from == 0 ? initialLastScalar : prevState.lastScalar
                 let previousWord = from == 0 ? nil : prevState.alt.text
-                var winner: AltText?
-                var bestGain = -Double.infinity
-                for alt in alts {
-                    let g = log(Double(alt.weight) + 1)
-                        + (freq?.wordLogBoost(alt.text, code: codeStr) ?? 0)
+
+                // 栈上维护本前驱下得分最高的至多 3 个不同写法，避免内层循环堆分配。
+                var idx0 = -1, idx1 = -1, idx2 = -1
+                var g0 = -Double.infinity, g1 = -Double.infinity, g2 = -Double.infinity
+
+                for aIdx in 0..<alts.count {
+                    let alt = alts[aIdx]
+                    let staticBoost = from == 0
+                        ? openingStaticBigramBoost(alt.text)
+                        : staticBigramBoost(raw, previousWord, alt.text)
+                    let g = baseGains[aIdx]
                         + (freq?.segmentBoost(previousLast, alt.text) ?? 0)
-                        + staticBigramBoost(raw, previousWord, alt.text)
-                    if g > bestGain {
-                        bestGain = g
-                        winner = alt
+                        + staticBoost
+                        + surrounding.recurrenceBonus(
+                            prevLastScalar: previousScalar, text: alt.text,
+                            isVirtual: alt.isVirtual)
+                    if g > g0 {
+                        g2 = g1; idx2 = idx1
+                        g1 = g0; idx1 = idx0
+                        g0 = g; idx0 = aIdx
+                    } else if keepCount >= 2 && g > g1 {
+                        g2 = g1; idx2 = idx1
+                        g1 = g; idx1 = aIdx
+                    } else if keepCount >= 3 && g > g2 {
+                        g2 = g; idx2 = aIdx
                     }
                 }
-                guard let picked = winner else { continue }
-                let nextScore = prevState.score + bestGain - segmentPenalty - charPenalty
-                // 如果只看末词去重，保留一条第二高分路径以便后续静态搭配反超。
-                let nextState = BeamState(
-                    score: nextScore,
-                    prevIdx: from,
-                    prevBeam: bIdx,
-                    segs: prevState.segs + 1,
-                    alt: picked,
-                    code: codeStr,
-                    lastChar: picked.text.last.map(String.init) ?? "",
-                    prevLastChar: previousLast,
-                    prevWord: previousWord,
-                    lastFinal: final ?? 0)
-                insertBeam(to, nextState)
-                // 若有第二个不同写法且分差不远，也尝试保留到 beam 中供后续二元搭配竞争。
-                if beams[to].count < composeBeamWidth && alts.count > 1 && bigramCount > 0 {
-                    var runnerUp: AltText?
-                    var runnerGain = -Double.infinity
-                    for alt in alts where alt.text != picked.text {
-                        let g = log(Double(alt.weight) + 1)
-                            + (freq?.wordLogBoost(alt.text, code: codeStr) ?? 0)
-                            + (freq?.segmentBoost(previousLast, alt.text) ?? 0)
-                            + staticBigramBoost(raw, previousWord, alt.text)
-                        if g > runnerGain {
-                            runnerGain = g
-                            runnerUp = alt
-                        }
-                    }
-                    if let second = runnerUp {
-                        insertBeam(
-                            to,
-                            BeamState(
-                                score: prevState.score + runnerGain - segmentPenalty - charPenalty,
-                                prevIdx: from,
-                                prevBeam: bIdx,
-                                segs: prevState.segs + 1,
-                                alt: second,
-                                code: codeStr,
-                                lastChar: second.text.last.map(String.init) ?? "",
-                                prevLastChar: previousLast,
-                                prevWord: previousWord,
-                                lastFinal: final ?? 0))
-                    }
+
+                @inline(__always)
+                func emitEdge(_ aIdx: Int, _ gain: Double) {
+                    guard aIdx >= 0 else { return }
+                    let picked = alts[aIdx]
+                    let nextScore = prevState.score + gain - segmentPenalty - charPenalty
+                    let lastScalar = picked.text.unicodeScalars.last?.value ?? 0
+                    let lastChar = lastScalar != 0
+                        ? String(Unicode.Scalar(lastScalar)!) : ""
+                    insertBeam(
+                        to,
+                        ComposeBeamState(
+                            score: nextScore,
+                            edgeGain: gain,
+                            prevIdx: from,
+                            prevBeam: bIdx,
+                            segs: prevState.segs + 1,
+                            alt: picked,
+                            code: codeStr,
+                            lastChar: lastChar,
+                            lastScalar: lastScalar,
+                            prevLastChar: previousLast,
+                            prevLastScalar: previousScalar,
+                            prevWord: previousWord,
+                            lastFinal: final ?? 0))
+                }
+
+                emitEdge(idx0, g0)
+                if keepCount >= 2 { emitEdge(idx1, g1) }
+                if keepCount >= 3 { emitEdge(idx2, g2) }
+            }
+        }
+
+        // 按终点列 j 升序推进，只计算超出前缀缓存的新增列 (commonSyls + 1)...syls。
+        if commonSyls < syls {
+            for j in (commonSyls + 1)...syls {
+                let startI = max(0, j - maxWordSyllables)
+                for i in startI..<j {
+                    if beams[i].isEmpty { continue }
+                    edge(i, j, UnsafeBufferPointer(rebasing: p[(i * 2)..<(j * 2)]), nil)
                 }
             }
         }
 
-        for i in 0..<syls {
-            if beams[i].isEmpty { continue }
-            var j = i + 1
-            while j <= syls && j - i <= maxWordSyllables {
-                edge(i, j, Array(p[(i * 2)..<(j * 2)]), nil)
-                j += 1
-            }
+        // 写回完整偶数音节前缀缓存，供下一次按键或退格增量复用。
+        if let cache {
+            let evenLen = syls * 2
+            var slot = ComposeCache.Slot()
+            slot.code = Array(p[0..<evenLen])
+            slot.beams = Array(beams[0...syls])
+            slot.syllableMasks = syllableMasks
+            slot.freqVersion = freqVersion
+            slot.activeFreqCtx = activeFreqCtx
+            slot.surroundingRaw = surrounding.rawText
+            cache.store(slot, replacing: matchedSlot)
         }
 
         // 末尾那个声母音节：词跨 [i,total) 的编码是 buf[i*2:] 再补一个韵母键。
         if odd {
             let from = max(0, total - maxWordSyllables)
             if from <= syls {
+                var probe = [UInt8]()
+                probe.reserveCapacity(maxWordSyllables * 2)
                 for i in from...syls {
                     if beams[i].isEmpty { continue }
-                    var code = Array(p[(i * 2)..<p.count])
+                    probe.removeAll(keepingCapacity: true)
+                    probe.append(contentsOf: p[(i * 2)..<p.count])
+                    probe.append(0)
+                    let lastPos = probe.count - 1
                     for f in UInt8(ascii: "a")...UInt8(ascii: "z") {
-                        code.append(f)
-                        edge(i, total, code, f)
-                        code.removeLast()
+                        probe[lastPos] = f
+                        probe.withUnsafeBufferPointer { edge(i, total, $0, f) }
                     }
                 }
             }
@@ -787,7 +1113,7 @@ extension Dict {
         }) else { return [] }
 
         // 回溯出每段选中的状态。
-        var pathStates: [BeamState] = []
+        var pathStates: [ComposeBeamState] = []
         pathStates.reserveCapacity(winnerState.segs)
         var curIdx = total
         var curBeam = winnerBeamIdx
@@ -804,15 +1130,25 @@ extension Dict {
         let lastIdx = pathStates.count - 1
         let lastState = pathStates[lastIdx]
         let lastCode = Array(lastState.code.utf8)
-        let rawLastAlts = exactAlts(raw, lastCode, lastSegmentScan)
-        if rawLastAlts.isEmpty { return [] }
+        let rawLastAlts = exactAlts(
+            raw, lastCode, lastSegmentScan,
+            extraTexts: freq?.preferredWords(forCode: lastState.code),
+            extraScalars: (lastCode.count == 2 && surrounding.hasRecurrence)
+                ? surrounding.charBitmasks : nil)
+        var allLastAlts = rawLastAlts
+        if !allLastAlts.contains(where: { $0.text == lastState.alt.text }) {
+            allLastAlts.append(lastState.alt)
+        }
+        if allLastAlts.isEmpty { return [] }
         func lastSegScore(_ x: AltText) -> Double {
             log(Double(x.weight) + 1)
                 + (freq?.wordLogBoost(x.text, code: lastState.code, maxBoost: composeLastFreqBoost) ?? 0)
                 + (freq?.segmentBoost(lastState.prevLastChar, x.text) ?? 0)
                 + staticBigramBoost(raw, lastState.prevWord, x.text)
+                + surrounding.recurrenceBonus(
+                    prevLastScalar: lastState.prevLastScalar, text: x.text, isVirtual: x.isVirtual)
         }
-        let rankedLast = rawLastAlts.sorted { x, y in
+        let rankedLast = allLastAlts.sorted { x, y in
             let sx = lastSegScore(x)
             let sy = lastSegScore(y)
             if sx != sy { return sx > sy }
@@ -824,19 +1160,7 @@ extension Dict {
             if lastAlts.count > lastSegmentAlts { lastAlts.removeLast() }
         }
         let mainLast = lastAlts[0]
-        let mainLastScore = lastSegScore(mainLast)
-        let basePrefixScore = winnerState.score - lastSegScore(lastState.alt)
-            + (freq?.wordLogBoost(lastState.alt.text, code: lastState.code) ?? 0)
-            + (freq?.segmentBoost(lastState.prevLastChar, lastState.alt.text) ?? 0)
-            + staticBigramBoost(raw, lastState.prevWord, lastState.alt.text)
-        // 用实际整条路径分（保持末段按 lastSegScore 的排序不变）。
-        let prefixOnlyScore = winnerState.score - (
-            log(Double(lastState.alt.weight) + 1)
-            + (freq?.wordLogBoost(lastState.alt.text, code: lastState.code) ?? 0)
-            + (freq?.segmentBoost(lastState.prevLastChar, lastState.alt.text) ?? 0)
-            + staticBigramBoost(raw, lastState.prevWord, lastState.alt.text)
-        )
-        _ = basePrefixScore
+        let prefixOnlyScore = winnerState.score - lastState.edgeGain
 
         let bufCode = String(decoding: p, as: UTF8.self)
         var out: [Candidate] = []
@@ -857,7 +1181,6 @@ extension Dict {
                 + (freq?.boost(text, code: bufCode) ?? 0)
             out = insertCandidate(out, Candidate(text, p.count, score, code: bufCode), limit)
         }
-        _ = mainLastScore
         emit(mainLast, isVariant: false)
         // 只为最后一段出同音备选：前面的段换字会一口气刷出整屏同义副本，
         // 把「这个」「输入法」这些真正可选的短词挤到后面。末尾段是用户

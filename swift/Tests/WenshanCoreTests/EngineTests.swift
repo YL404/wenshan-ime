@@ -1312,4 +1312,157 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(prefetched.items.count, 36)
         XCTAssertTrue(prefetched.hasMore)
     }
+
+    /// 光标前文重现加权：既提升词库已有同音词，也通过前文位图还原词库外专名，
+    /// 且过滤含高频虚词的跨词滑窗以免撕裂正常词边界。
+    func testSurroundingContextRecurrenceAndVirtualWord() {
+        let d = buildDict([
+            // 词库内同音词竞争：无前文时「城市」高于「程式」
+            Entry(code: "igui", text: "城市", weight: 80_000),
+            Entry(code: "igui", text: "程式", weight: 5_000),
+            Entry(code: "glig", text: "改成", weight: 40_000),
+            // 词库外 2 字专名「词格」：词库里只有低频「此歌」与单字「词」「格」
+            Entry(code: "cige", text: "此歌", weight: 3_000),
+            Entry(code: "ci", text: "词", weight: 200_000),
+            Entry(code: "ge", text: "格", weight: 200_000),
+            Entry(code: "sbso", text: "搜索", weight: 90_000),
+            // 验证含虚词的前文片段不会生成虚拟词撕裂正常词
+            Entry(code: "ugmu", text: "声母", weight: 50_000),
+            Entry(code: "he", text: "和", weight: 500_000),
+            Entry(code: "ypmu", text: "韵母", weight: 50_000),
+            Entry(code: "yp", text: "韵", weight: 100_000),
+            Entry(code: "mu", text: "木", weight: 100_000),
+        ])
+        let e = Engine(dict: d)
+
+        // 无前文默认出「城市改成」
+        typeKeys(e, "iguiglig")
+        XCTAssertEqual(e.candidates.first?.text, "城市改成")
+
+        // 有前文提到「程式」后，组句切到「程式改成」
+        e.reset()
+        e.setSurroundingContext("我们正在把旧的程式逐步迁移。")
+        typeKeys(e, "iguiglig")
+        XCTAssertEqual(e.candidates.first?.text, "程式改成")
+
+        // 前文出现词库外专名「词格」，打 cigesbso 还原「词格搜索」
+        e.reset()
+        e.setSurroundingContext("长句解码的核心是词格搜索。")
+        typeKeys(e, "cigesbso")
+        XCTAssertEqual(e.candidates.first?.text, "词格搜索")
+
+        // 前文含「声母和韵母」，中间带虚词「和」不应抽成虚拟词拆散「韵母」
+        e.reset()
+        e.setSurroundingContext("固定分成声母和韵母两键。")
+        typeKeys(e, "ugmuheypmu")
+        XCTAssertEqual(e.candidates.first?.text, "声母和韵母")
+    }
+
+    /// 精确查词（非组句）命中完整前文重现词时在同层内提权。
+    func testSurroundingContextExactLookupBoost() {
+        let d = buildDict([
+            Entry(code: "igui", text: "城市", weight: 80_000),
+            Entry(code: "igui", text: "程式", weight: 5_000),
+        ])
+        let e = Engine(dict: d)
+        typeKeys(e, "igui")
+        XCTAssertEqual(e.candidates.first?.text, "城市")
+
+        e.reset()
+        e.setSurroundingContext("刚刚重构了旧的程式。")
+        typeKeys(e, "igui")
+        XCTAssertEqual(e.candidates.first?.text, "程式")
+    }
+
+    /// 光标紧邻前文汉字时，首段可直接触发静态二元搭配，无需依赖 5 秒内的 Freq.context。
+    func testSurroundingContextOpeningStaticBigram() {
+        let entries = [
+            Entry(code: "ffxi", text: "分息", weight: 50_000),
+            Entry(code: "ffxi", text: "分析", weight: 10_000),
+            Entry(code: "qykd", text: "情况", weight: 50_000),
+        ]
+        let bigrams = [
+            BigramEntry(hash: bigramHash("冷静", "分析"), weight: 400_000),
+        ]
+        let d = try! Dict(data: writeDict(entries, bigrams: bigrams))
+        let e = Engine(dict: d)
+        typeKeys(e, "ffxiqykd")
+        XCTAssertEqual(e.candidates.first?.text, "分息情况")
+
+        e.reset()
+        e.setSurroundingContext("请保持冷静")
+        typeKeys(e, "ffxiqykd")
+        XCTAssertEqual(e.candidates.first?.text, "分析情况")
+    }
+
+    /// 排在 altPerSegment 之后的低频同音词，只要用户选过记入 Freq，仍能被纳入长句词格并胜出。
+    func testComposeAdmitsLearnedHomophonePastAltLimit() {
+        var entries: [Entry] = [
+            Entry(code: "womf", text: "我们", weight: 100_000),
+        ]
+        for i in 0..<20 {
+            entries.append(Entry(code: "ji", text: "基\(i)", weight: UInt32(50_000 - i * 100)))
+        }
+        // 目标字「寄」排在第 21 位，远超 altPerSegment(12)。
+        entries.append(Entry(code: "ji", text: "寄", weight: 500))
+        let d = buildDict(entries)
+        let f = Freq(codeCounts: ["ji\t寄": 30])
+        let e = Engine(dict: d)
+        e.setFreq(f)
+
+        typeKeys(e, "womfji")
+        XCTAssertEqual(e.candidates.first?.text, "我们寄")
+    }
+
+    /// 前缀增量 DP 缓存经逐键输入、退格和上下文切换后，输出须与冷算完全一致；
+    /// Session 仅在新开缓冲时读取一次光标前文，续打不重复回调宿主。
+    func testComposePrefixCacheConsistencyAndContextReadFrequency() {
+        let entries = [
+            Entry(code: "womf", text: "我们", weight: 100_000),
+            Entry(code: "jixv", text: "继续", weight: 90_000),
+            Entry(code: "ffxi", text: "分析", weight: 80_000),
+            Entry(code: "ffxi", text: "分息", weight: 85_000),
+            Entry(code: "qykd", text: "情况", weight: 95_000),
+            Entry(code: "de", text: "的", weight: 500_000),
+        ]
+        let bigrams = [
+            BigramEntry(hash: bigramHash("继续", "分析"), weight: 400_000),
+            BigramEntry(hash: bigramHash("分析", "情况"), weight: 400_000),
+        ]
+        let d = try! Dict(data: writeDict(entries, bigrams: bigrams))
+        let ctx = "大家一起继续分析"
+
+        // 逐键输入 + 退格 + 续打（命中前缀缓存）
+        let cached = Engine(dict: d)
+        var readCount = 0
+        let session = Session(eng: cached)
+        session.setContextBefore {
+            readCount += 1
+            return ctx
+        }
+        typeKeys(session, "womfjixvffxiqykd")
+        XCTAssertEqual(readCount, 1, "同一轮组合内应只读取一次光标前文")
+        let cachedFull = candidateTexts(session.candidates)
+
+        _ = session.backspace()
+        _ = session.backspace()
+        _ = session.backspace()
+        _ = session.backspace()
+        let cachedAfterBack = candidateTexts(session.candidates)
+
+        // 对比冷算结果（不复用缓存）
+        let coldFull = d.compose(
+            Array("womfjixvffxiqykd".utf8), limit: 9, freq: nil,
+            surrounding: SurroundingContext(text: ctx), cache: nil
+        ).map(\.text)
+        let coldAfterBack = d.compose(
+            Array("womfjixvffxi".utf8), limit: 9, freq: nil,
+            surrounding: SurroundingContext(text: ctx), cache: nil
+        ).map(\.text)
+
+        XCTAssertEqual(cachedFull.first, "我们继续分析情况")
+        XCTAssertEqual(cachedAfterBack.first, "我们继续分析")
+        XCTAssertEqual(cachedFull.first, coldFull.first)
+        XCTAssertEqual(cachedAfterBack.first, coldAfterBack.first)
+    }
 }

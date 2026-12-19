@@ -40,6 +40,8 @@ public final class Freq {
     var counts: [String: UInt32]
     /// 按「编码 \t 词」隔离的用户词频，避免多音字（「的」de/di）跨读音污染。
     var codeCounts: [String: UInt32]
+    /// 按编码索引的用户曾选过的词，供组句词格把用户高频低位同音词强制纳入搜索。
+    var codeWords: [String: Set<String>]
     /// 键是「上一个上屏词的末字 \t 当前词」。
     var pairs: [String: UInt32]
     /// 中英同码竞争偏好：键是「小写缓冲 \t zh|en」，只在同缓冲同时存在中英候选时累计。
@@ -48,6 +50,8 @@ public final class Freq {
     var context: String
     /// 最近一次更新 context 的时间戳（referenceDate）。
     var contextAt: TimeInterval
+    /// 任何词频/接续/上下文变化时递增，供组句前缀 DP 缓存做 O(1) 失效检查。
+    var version: UInt64
     var dirty: Int
     let path: String
     /// 上次读入或写出时文件的修改时间，用来发现别的进程改过它。
@@ -62,12 +66,31 @@ public final class Freq {
     ) {
         self.counts = counts
         self.codeCounts = codeCounts
+        self.codeWords = [:]
         self.pairs = pairs
         self.mixPrefs = mixPrefs
         self.context = ""
         self.contextAt = 0
+        self.version = 0
         self.dirty = 0
         self.path = path
+        rebuildCodeWordsIndex()
+    }
+
+    func rebuildCodeWordsIndex() {
+        codeWords.removeAll(keepingCapacity: true)
+        for key in codeCounts.keys {
+            guard let tab = key.firstIndex(of: "\t") else { continue }
+            let code = String(key[..<tab])
+            let word = String(key[key.index(after: tab)...])
+            codeWords[code, default: []].insert(word)
+        }
+    }
+
+    /// 返回该双拼编码下用户曾经选过的词集合（O(1) 查表）。
+    func preferredWords(forCode code: String) -> Set<String>? {
+        guard let set = codeWords[code], !set.isEmpty else { return nil }
+        return set
     }
 
     /// 读取词频文件。
@@ -92,7 +115,10 @@ public final class Freq {
             } else {
                 guard !parts[0].isEmpty, !parts[1].isEmpty else { continue }
                 if isASCIILowerCode(parts[0]) {
-                    f.codeCounts[String(parts[0]) + "\t" + String(parts[1])] = n
+                    let code = String(parts[0])
+                    let word = String(parts[1])
+                    f.codeCounts[code + "\t" + word] = n
+                    f.codeWords[code, default: []].insert(word)
                 } else if parts[0].hasPrefix("~"),
                           isASCIILowerCode(parts[0].dropFirst()),
                           parts[1] == "zh" || parts[1] == "en"
@@ -169,8 +195,11 @@ public final class Freq {
 
     /// 主动清空上下文（切换输入框、输入标点或超时）。
     public func clearContext() {
-        context = ""
-        contextAt = 0
+        if !context.isEmpty || contextAt != 0 {
+            context = ""
+            contextAt = 0
+            version &+= 1
+        }
     }
 
     func activeContext(now: TimeInterval = Date.timeIntervalSinceReferenceDate) -> String {
@@ -196,6 +225,7 @@ public final class Freq {
         if !code.isEmpty, isASCIILowerCode(code[...]) {
             let key = code + "\t" + text
             codeCounts[key, default: 0] += 1
+            codeWords[code, default: []].insert(text)
             codeKey = key
         } else {
             counts[text, default: 0] += 1
@@ -229,6 +259,7 @@ public final class Freq {
             contextAt = 0
         }
         dirty += 1
+        version &+= 1
         return FreqDelta(
             codeKey: codeKey, legacyText: legacyText, mixKey: nil, pairKeys: pairKeys,
             prevContext: prevContext, prevContextAt: prevContextAt)
@@ -237,7 +268,17 @@ public final class Freq {
     /// 上屏后立即退格：撤销刚刚那次错误选词写入的词频和二元接续。
     func rollback(_ delta: FreqDelta) {
         if let key = delta.codeKey, let n = codeCounts[key] {
-            if n <= 1 { codeCounts.removeValue(forKey: key) } else { codeCounts[key] = n - 1 }
+            if n <= 1 {
+                codeCounts.removeValue(forKey: key)
+                if let tab = key.firstIndex(of: "\t") {
+                    let code = String(key[..<tab])
+                    let word = String(key[key.index(after: tab)...])
+                    codeWords[code]?.remove(word)
+                    if codeWords[code]?.isEmpty == true { codeWords.removeValue(forKey: code) }
+                }
+            } else {
+                codeCounts[key] = n - 1
+            }
         }
         if let text = delta.legacyText, let n = counts[text] {
             if n <= 1 { counts.removeValue(forKey: text) } else { counts[text] = n - 1 }
@@ -253,6 +294,7 @@ public final class Freq {
         context = delta.prevContext
         contextAt = delta.prevContextAt
         dirty += 1
+        version &+= 1
     }
 
     /// 未落盘的选词是否攒够了 saveEvery 次。
@@ -267,6 +309,11 @@ public final class Freq {
         let matchingCodeKeys = codeCounts.keys.filter { $0.hasSuffix(suffix) }
         for key in matchingCodeKeys {
             codeCounts.removeValue(forKey: key)
+            if let tab = key.firstIndex(of: "\t") {
+                let code = String(key[..<tab])
+                codeWords[code]?.remove(text)
+                if codeWords[code]?.isEmpty == true { codeWords.removeValue(forKey: code) }
+            }
         }
         let prefix = text + "\t"
         let matchingKeys = pairs.keys.filter { $0.hasSuffix(suffix) || $0.hasPrefix(prefix) }
@@ -278,6 +325,7 @@ public final class Freq {
         let removedPairs = !matchingKeys.isEmpty
         if removedCounts || removedCodeCounts || removedPairs {
             dirty += 1
+            version &+= 1
             return true
         }
         return false
@@ -290,7 +338,11 @@ public final class Freq {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let texts = cappedKeys(&counts, maxFreqEntries)
+        let prevCodeCount = codeCounts.count
         let codeKeys = cappedKeys(&codeCounts, maxFreqEntries)
+        if codeCounts.count != prevCodeCount {
+            rebuildCodeWordsIndex()
+        }
         let keys = cappedKeys(&pairs, maxPairEntries)
         let mixKeys = cappedKeys(&mixPrefs, maxMixPrefEntries)
         var out = ""

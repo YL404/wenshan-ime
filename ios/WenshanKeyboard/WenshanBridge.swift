@@ -38,6 +38,7 @@ final class WenshanBridge {
     private var session: Session?
     private var engine: Engine?
     private var lastRune: Unicode.Scalar?
+    private var lastContextBefore = ""
     private var lastResult: Result?
 
     private static let empty = BridgeOutcome(
@@ -51,6 +52,7 @@ final class WenshanBridge {
         session = nil
         engine = nil
         lastRune = nil
+        lastContextBefore = ""
 
         guard let url = Bundle.main.url(forResource: "dict", withExtension: "bin") else {
             return "扩展里找不到 dict.bin"
@@ -69,6 +71,7 @@ final class WenshanBridge {
             }
             let sess = Session(eng: eng)
             sess.setLookbehind { [weak self] in self?.lastRune }
+            sess.setContextBefore { [weak self] in self?.lastContextBefore ?? "" }
             sess.setLookahead { [weak self] in self?.contextAfter().unicodeScalars.first }
             if !dataDirectory.path.isEmpty {
                 eng.setFreq(
@@ -158,7 +161,11 @@ final class WenshanBridge {
         engine?.calibratedCenter(for: letter, frame: frame)
             ?? KeyPoint(x: frame.centerX, y: frame.centerY)
     }
-    func editorDidChange() { session?.editorDidChange() }
+    func editorDidChange() {
+        lastRune = nil
+        lastContextBefore = ""
+        session?.editorDidChange()
+    }
 
     func manage(_ text: String, pin: Bool) -> (changed: Bool, outcome: BridgeOutcome?) {
         guard let engine, engine.manage(text, pin: pin) else { return (false, nil) }
@@ -237,6 +244,11 @@ final class WenshanBridge {
             trimmed = String(trimmed.dropLast(preedit.count))
         }
         lastRune = trimmed.unicodeScalars.last
+        if trimmed.unicodeScalars.count > 96 {
+            lastContextBefore = String(String.UnicodeScalarView(trimmed.unicodeScalars.suffix(96)))
+        } else {
+            lastContextBefore = trimmed
+        }
     }
 
     private func snapshot(_ result: Result? = nil) -> BridgeOutcome {

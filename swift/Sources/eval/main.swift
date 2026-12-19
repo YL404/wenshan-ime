@@ -165,6 +165,7 @@ for round in 0..<repeatCount {
         let ctx = useContext ? item.context : ""
         if !ctx.isEmpty {
             session.setLookbehind { ctx.unicodeScalars.last }
+            session.setContextBefore { ctx }
         }
         for b in item.code.utf8 {
             let t0 = clock.now

@@ -76,6 +76,13 @@ final class AppState {
                 return self.characterBefore(client)
             }
         }
+        // 组句首段衔接与前文重现加权：仅在每轮新组合开头读一次光标前最多 64 字。
+        session.setContextBefore { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let client = self.currentClient else { return "" }
+                return self.textBefore(client)
+            }
+        }
     }
 
     func start(enableClipboard: Bool = true) {
@@ -422,27 +429,33 @@ final class AppState {
         }
     }
 
-    /// 取光标前一个字符，用来判断中英文之间要不要补空格。
-    /// 不是所有 IMK 客户端都实现或都肯给正文，取不到就返回 nil。
-    func characterBefore(_ client: any IMKTextInput) -> Unicode.Scalar? {
-        guard responds(client, "attributedSubstringFromRange:"),
+    /// 取光标前最多 maxLength 个 UTF-16 单元的正文，供句首衔接与前文重现加权使用。
+    /// 仅在每轮新组合开头调用一次；客户端不支持或取不到时返回空串。
+    func textBefore(_ client: any IMKTextInput, maxLength: Int = 64) -> String {
+        guard maxLength > 0,
+              responds(client, "attributedSubstringFromRange:"),
               responds(client, "selectedRange")
-        else { return nil }
+        else { return "" }
         var loc = client.selectedRange().location
-        // 组合中光标停在预编辑串末尾，要越过它看正文。
         if responds(client, "markedRange") {
             let marked = client.markedRange()
             if marked.length > 0 && marked.location != NSNotFound {
                 loc = marked.location
             }
         }
-        guard loc != 0, loc != NSNotFound else { return nil }
-        // 往前多取一格，代理对和组合字符才不会被切一半。
-        let start = loc >= 2 ? loc - 2 : 0
+        guard loc != 0, loc != NSNotFound else { return "" }
+        let start = loc > maxLength ? loc - maxLength : 0
         guard let attr = client.attributedSubstring(
             from: NSRange(location: start, length: loc - start))
-        else { return nil }
-        return attr.string.unicodeScalars.last
+        else { return "" }
+        return attr.string
+    }
+
+    /// 取光标前一个字符，用来判断中英文之间要不要补空格。
+    /// 不是所有 IMK 客户端都实现或都肯给正文，取不到就返回 nil。
+    func characterBefore(_ client: any IMKTextInput) -> Unicode.Scalar? {
+        let s = textBefore(client, maxLength: 2)
+        return s.unicodeScalars.last
     }
 
     // MARK: - 演示
