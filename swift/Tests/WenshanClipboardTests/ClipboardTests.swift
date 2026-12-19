@@ -193,6 +193,161 @@ final class ClipboardTests: XCTestCase {
         }
     }
 
+    func testOfflineDeleteAndEditOutboxSurvivesRestartAndBlocksResurrection() async {
+        let t0 = Date(timeIntervalSince1970: 5_000)
+        let store1 = ClipboardStore(directoryURL: tempDir)
+
+        let textItem = await store1.addText("已同步文字", sourceDevice: "Mac", now: t0).upserted!
+        let png = makeTestPNG(width: 40, height: 40, red: 200, green: 50, blue: 50)
+        let prep = try! XCTUnwrap(ClipboardImageCodec.prepare(from: png))
+        let imgItem = await store1.addPreparedImage(prep, sourceDevice: "Mac", now: t0.addingTimeInterval(1)).upserted!
+
+        // 模拟两者均已完成首次同步（已落盘 systemFields）。
+        await store1.markAssetUploaded(id: imgItem.id)
+        await store1.markRecordSaved(id: textItem.id, systemFields: Data("meta-text".utf8), savedUpdatedAt: t0)
+        await store1.markRecordSaved(id: imgItem.id, systemFields: Data("meta-img".utf8), savedUpdatedAt: t0.addingTimeInterval(1))
+        let cleanOutbox = await store1.pendingSyncOutbox()
+        XCTAssertTrue(cleanOutbox.isEmpty)
+
+        // 离线期间：修改置顶 + 删除图片。
+        let tPin = t0.addingTimeInterval(2)
+        _ = await store1.togglePin(id: textItem.id, now: tPin)
+        let deleted = await store1.delete(id: imgItem.id)
+        XCTAssertTrue(deleted)
+
+        // 重启重新打开仓库，离线待同步队列必须持久化保留。
+        let store2 = ClipboardStore(directoryURL: tempDir)
+        let outbox = await store2.pendingSyncOutbox()
+        XCTAssertEqual(outbox.pendingSaveIDs, [textItem.id])
+        XCTAssertEqual(outbox.pendingDeleteIDs, [imgItem.id])
+        XCTAssertEqual(outbox.pendingAssetDeleteIDs, [imgItem.id])
+        XCTAssertTrue(outbox.pendingAssetUploadIDs.isEmpty)
+
+        // 若删除尚未发往云端前，冷启动拉回旧远端记录，必须被待删队列拦截，不能复活。
+        _ = await store2.applyRemoteUpsert(imgItem, thumbnailData: prep.thumbnailData)
+        let itemsAfterRemote = await store2.allItems()
+        XCTAssertFalse(itemsAfterRemote.contains(where: { $0.id == imgItem.id }))
+
+        // 若保存回调返回的是旧时间戳（上传期间本地又改过一次），不得提前清除 pendingSaveIDs。
+        await store2.markRecordSaved(id: textItem.id, systemFields: Data("meta-text-v2".utf8), savedUpdatedAt: t0)
+        let outboxAfterStaleSave = await store2.pendingSyncOutbox()
+        XCTAssertEqual(outboxAfterStaleSave.pendingSaveIDs, [textItem.id])
+
+        // 匹配最新时间戳后才清除待保存；确认删除后清除待删与待删原图。
+        await store2.markRecordSaved(id: textItem.id, systemFields: Data("meta-text-v3".utf8), savedUpdatedAt: tPin)
+        await store2.markRecordDeleted(id: imgItem.id)
+        await store2.markAssetDeleted(id: imgItem.id)
+        let finalOutbox = await store2.pendingSyncOutbox()
+        XCTAssertTrue(finalOutbox.isEmpty)
+    }
+
+    func testRemoteImageEvictionAndDedupQueueCloudAssetDeletion() async {
+        let limits = ClipboardStore.Limits(maxTextItems: 10, maxImageItems: 1)
+        let store = ClipboardStore(directoryURL: tempDir, limits: limits)
+        let t0 = Date(timeIntervalSince1970: 6_000)
+
+        let png1 = makeTestPNG(width: 48, height: 48, red: 10, green: 20, blue: 240)
+        let png2 = makeTestPNG(width: 48, height: 48, red: 240, green: 200, blue: 10)
+        let prep1 = try! XCTUnwrap(ClipboardImageCodec.prepare(from: png1))
+        let prep2 = try! XCTUnwrap(ClipboardImageCodec.prepare(from: png2))
+
+        // 本地先有一张已同步图片 localImg。
+        let localImg = await store.addPreparedImage(prep1, sourceDevice: "Mac", now: t0).upserted!
+        await store.markAssetUploaded(id: localImg.id)
+        await store.markRecordSaved(id: localImg.id, systemFields: Data("m1".utf8), savedUpdatedAt: t0)
+
+        // 远端合入一张新图片，触发 maxImageItems=1 淘汰 localImg：必须同时排队删记录和原图资产。
+        let remoteNew = ClipboardItem(
+            id: UUID(),
+            kind: .image,
+            contentHash: prep2.contentHash,
+            imageWidth: prep2.width,
+            imageHeight: prep2.height,
+            imageByteSize: prep2.fullData.count,
+            createdAt: t0.addingTimeInterval(2),
+            updatedAt: t0.addingTimeInterval(2),
+            sourceDevice: "iPhone"
+        )
+        let evicted = await store.applyRemoteUpsert(remoteNew, thumbnailData: prep2.thumbnailData)
+        XCTAssertEqual(evicted, [localImg.id])
+        await store.saveRecordSystemFields(Data("m2".utf8), for: remoteNew.id)
+
+        let outboxAfterEvict = await store.pendingSyncOutbox()
+        XCTAssertTrue(outboxAfterEvict.pendingDeleteIDs.contains(localImg.id))
+        XCTAssertTrue(outboxAfterEvict.pendingAssetDeleteIDs.contains(localImg.id))
+        XCTAssertFalse(outboxAfterEvict.pendingAssetUploadIDs.contains(remoteNew.id))
+
+        // 收到远端删除事件应移除本地条目且不回写 pendingDeleteIDs。
+        let removedByRemote = await store.applyRemoteDelete(id: remoteNew.id)
+        XCTAssertTrue(removedByRemote)
+        let outboxAfterRemoteDel = await store.pendingSyncOutbox()
+        XCTAssertFalse(outboxAfterRemoteDel.pendingDeleteIDs.contains(remoteNew.id))
+        XCTAssertFalse(outboxAfterRemoteDel.pendingAssetDeleteIDs.contains(remoteNew.id))
+    }
+
+    func testLegacyIndexWithoutOutboxFieldsDecodesAndSchedulesUnsyncedItems() async throws {
+        let legacyItem = ClipboardItem(
+            kind: .text,
+            contentHash: ClipboardItem.sha256Hex("旧版本条目"),
+            text: "旧版本条目",
+            createdAt: Date(timeIntervalSince1970: 7_000),
+            updatedAt: Date(timeIntervalSince1970: 7_000),
+            sourceDevice: "Mac"
+        )
+        struct LegacyDiskIndex: Encodable {
+            let version: Int
+            let items: [ClipboardItem]
+            let lastSyncedAt: Date?
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(LegacyDiskIndex(version: 1, items: [legacyItem], lastSyncedAt: nil))
+        try data.write(to: tempDir.appendingPathComponent("index.json"), options: .atomic)
+
+        let store = ClipboardStore(directoryURL: tempDir)
+        let items = await store.allItems()
+        XCTAssertEqual(items.map(\.id), [legacyItem.id])
+
+        // 缺少 .ckmeta 的旧条目应自动进入待同步队列。
+        let outbox = await store.pendingSyncOutbox()
+        XCTAssertEqual(outbox.pendingSaveIDs, [legacyItem.id])
+        XCTAssertTrue(outbox.pendingDeleteIDs.isEmpty)
+    }
+
+    func testConcurrentMultiInstanceWritesDoNotLoseUpdates() async {
+        let storeA = ClipboardStore(directoryURL: tempDir, syncStateFilename: "sync_a.bin")
+        let storeB = ClipboardStore(directoryURL: tempDir, syncStateFilename: "sync_b.bin")
+        let baseTime = Date(timeIntervalSince1970: 8_000)
+        let perWriter = 25
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<perWriter {
+                group.addTask {
+                    _ = await storeA.addText(
+                        "A-\(i)",
+                        sourceDevice: "iOS-Host",
+                        now: baseTime.addingTimeInterval(TimeInterval(i))
+                    )
+                }
+                group.addTask {
+                    _ = await storeB.addText(
+                        "B-\(i)",
+                        sourceDevice: "iOS-Keyboard",
+                        now: baseTime.addingTimeInterval(TimeInterval(i + perWriter))
+                    )
+                }
+            }
+        }
+
+        let verifier = ClipboardStore(directoryURL: tempDir, syncStateFilename: "sync_verify.bin")
+        let allTexts = Set(await verifier.allItems().compactMap(\.text))
+        XCTAssertEqual(allTexts.count, perWriter * 2)
+        for i in 0..<perWriter {
+            XCTAssertTrue(allTexts.contains("A-\(i)"), "缺少 A-\(i)")
+            XCTAssertTrue(allTexts.contains("B-\(i)"), "缺少 B-\(i)")
+        }
+    }
+
     private func makeTestPNG(width: Int, height: Int, red: UInt8, green: UInt8, blue: UInt8) -> Data {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         for y in 0..<height {

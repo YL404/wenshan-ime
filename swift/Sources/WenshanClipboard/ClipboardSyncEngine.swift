@@ -26,6 +26,17 @@ public actor ClipboardSyncEngine {
     private let onStatusChange: @Sendable (ClipboardSyncStatus) async -> Void
     private let onLog: (@Sendable (String) -> Void)?
 
+    private enum AssetUploadOutcome {
+        case uploaded
+        case missingLocalFile
+        case retryableFailure(Error)
+    }
+
+    private enum AssetDeleteOutcome {
+        case deletedOrAbsent
+        case retryableFailure(Error)
+    }
+
     private var container: CKContainer?
     private var engine: CKSyncEngine?
     private var delegateBridge: DelegateBridge?
@@ -37,6 +48,9 @@ public actor ClipboardSyncEngine {
     private var lastAllowed = false
     private var startTask: Task<Void, Never>?
     private var inFlightFetchTask: Task<Void, Never>?
+    private var inFlightFlushTask: Task<Void, Never>?
+    private var isFetchingChanges = false
+    private var needsAnotherFlush = false
 
     public init(
         containerIdentifier: String = ClipboardDefaults.cloudKitContainerIdentifier,
@@ -124,19 +138,16 @@ public actor ClipboardSyncEngine {
         log("CKSyncEngine 启动 container=\(containerIdentifier) restored=\(serializedState != nil) push=\(enablePushSubscription)")
 
         await setStatus(.idle)
-        // 先拉取远端已有变更（建立 zoneState 并写入已有记录的 systemFields），
-        // 再把本地尚未同步过的记录（含引擎初始化前或另一进程写入的条目）排队补传。
-        await fetchChangesNow(forceZoneFetch: true, includeDatabaseScope: serializedState == nil)
-
         if serializedState == nil {
             let zone = CKRecordZone(zoneID: Self.itemZoneID)
             syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
         }
-        await enqueueUnsyncedLocalItems(using: syncEngine)
-        await sendChangesNow()
+        // 先拉取远端已有变更（建立 zoneState 并写入已有记录的 systemFields，同时受本地待删队列保护），
+        // 再把本地持久化队列中尚未同步的保存、删除与原图资产变更统一补传。
+        await fetchChangesNow(forceZoneFetch: true, includeDatabaseScope: serializedState == nil)
     }
 
-    /// 主动向 CloudKit 拉取增量变更，并补传本地尚未同步的条目。
+    /// 主动向 CloudKit 拉取增量变更，并补传本地尚未同步的保存、删除与图片资产。
     /// 若此前冷启动失败或尚未就绪，允许在有权限时自动补齐启动，避免静默哑火。
     public func fetchChangesNow(
         forceZoneFetch: Bool = true,
@@ -171,6 +182,7 @@ public actor ClipboardSyncEngine {
         lastCycleError = nil
         await setStatus(.syncing)
         do {
+            isFetchingChanges = true
             // 仅有一个同步区 ClipboardZone：显式刷新时直接按 Zone 拉取增量，避免无 APNs 的扩展
             // 被数据库级 change token 延迟挡住；首次冷启或遇到 zoneNotFound 时补跑 .all。
             if includeDatabaseScope || !hasFetchedItemZoneOnce {
@@ -190,10 +202,8 @@ public actor ClipboardSyncEngine {
                     hasFetchedItemZoneOnce = true
                 }
             }
-            let queued = await enqueueUnsyncedLocalItems(using: engine)
-            if queued > 0 {
-                try await engine.sendChanges()
-            }
+            isFetchingChanges = false
+            await flushPendingChanges()
             if let err = lastCycleError {
                 await setStatus(.error(err))
             } else {
@@ -202,78 +212,113 @@ public actor ClipboardSyncEngine {
                 await setStatus(.synced(now))
             }
         } catch {
+            isFetchingChanges = false
             log("fetchChanges 失败: \(error)")
             await setStatus(.error(Self.friendlyError(error)))
         }
     }
 
-    @discardableResult
-    private func enqueueUnsyncedLocalItems(using syncEngine: CKSyncEngine) async -> Int {
-        _ = await store.reloadFromDiskIfChanged()
-        let existing = await store.allItems()
-        var unsynced: [CKSyncEngine.PendingRecordZoneChange] = []
-        for item in existing {
-            if !(await store.hasRecordSystemFields(for: item.id)) {
-                if item.kind == .image {
-                    await uploadImageAsset(for: item.id)
-                }
-                unsynced.append(.saveRecord(Self.itemRecordID(for: item.id)))
+    /// 排空本地持久化的待同步队列（原图上传、元数据保存/删除、云端原图资产清理）。
+    /// 串行合并并发调用，避免重入导致重复上传或删除同一资产。
+    public func flushPendingChanges() async {
+        guard engine != nil else {
+            log("flushPendingChanges 延迟：同步引擎尚未就绪，待启动完成后自动补传")
+            return
+        }
+        if let existing = inFlightFlushTask {
+            needsAnotherFlush = true
+            await existing.value
+            return
+        }
+
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runFlushLoop()
+        }
+        inFlightFlushTask = task
+        await task.value
+        inFlightFlushTask = nil
+    }
+
+    private func runFlushLoop() async {
+        repeat {
+            needsAnotherFlush = false
+            await performFlushPendingChanges()
+        } while needsAnotherFlush
+    }
+
+    private func performFlushPendingChanges() async {
+        guard let engine else { return }
+        let initialOutbox = await store.pendingSyncOutbox()
+        let hasEnginePending = !engine.state.pendingRecordZoneChanges.isEmpty
+            || !engine.state.pendingDatabaseChanges.isEmpty
+        guard !initialOutbox.isEmpty || hasEnginePending else { return }
+
+        var flushError: String?
+
+        // 1. 先上传原图资产到 ClipboardAssetsZone：若原图上传失败，延后上传对应元数据，
+        //    避免对端看到缩略图却永远拉不到原图。
+        for id in initialOutbox.pendingAssetUploadIDs {
+            switch await uploadImageAsset(for: id) {
+            case .uploaded, .missingLocalFile:
+                await store.markAssetUploaded(id: id)
+            case .retryableFailure(let error):
+                flushError = Self.friendlyError(error)
             }
         }
-        if !unsynced.isEmpty {
-            syncEngine.state.add(pendingRecordZoneChanges: unsynced)
-            log("排队补传本地未同步记录 \(unsynced.count) 条")
-        }
-        return unsynced.count
-    }
 
-    private func sendChangesNow() async {
-        guard let engine else { return }
-        do {
-            try await engine.sendChanges()
-        } catch {
-            log("sendChanges 失败: \(error)")
-            await setStatus(.error(Self.friendlyError(error)))
-        }
-    }
+        // 2. 重新读取最新 outbox，确保上传期间发生的删除或新图片入队立即生效；
+        //    仍在 pendingAssetUploadIDs 中的图片暂不上传元数据。
+        let outbox = await store.pendingSyncOutbox()
+        var zoneChanges: [CKSyncEngine.PendingRecordZoneChange] = []
+        var saveCount = 0
+        var deleteCount = 0
+        var blockedAssets = 0
 
-    /// 排队保存一条本地新增或更新的记录（若为新图片则先上传原图到独立资产 Zone）。
-    public func enqueueSave(item: ClipboardItem, uploadFullImage: Bool) async {
-        guard let engine else {
-            log("enqueueSave 延迟：同步引擎尚未就绪，待启动完成后自动补传 \(item.id.uuidString)")
-            return
+        for id in outbox.pendingSaveIDs {
+            if outbox.pendingAssetUploadIDs.contains(id) {
+                blockedAssets += 1
+                continue
+            }
+            zoneChanges.append(.saveRecord(Self.itemRecordID(for: id)))
+            saveCount += 1
         }
-        if uploadFullImage, item.kind == .image {
-            await uploadImageAsset(for: item.id)
+        for id in outbox.pendingDeleteIDs {
+            zoneChanges.append(.deleteRecord(Self.itemRecordID(for: id)))
+            deleteCount += 1
         }
-        engine.state.add(pendingRecordZoneChanges: [.saveRecord(Self.itemRecordID(for: item.id))])
-        do {
-            try await engine.sendChanges()
-        } catch {
-            log("sendChanges(save) 失败: \(error)")
-            await setStatus(.error(Self.friendlyError(error)))
-        }
-    }
 
-    /// 排队删除一条或多条记录，并异步清理对应原图资产。
-    public func enqueueDelete(ids: [UUID]) async {
-        guard !ids.isEmpty else { return }
-        guard let engine else {
-            log("enqueueDelete 忽略：同步引擎尚未就绪 count=\(ids.count)")
-            return
+        if !zoneChanges.isEmpty {
+            engine.state.add(pendingRecordZoneChanges: zoneChanges)
+            log("排队同步本地变更 saves=\(saveCount) deletes=\(deleteCount) blockedAssets=\(blockedAssets)")
         }
-        let changes = ids.map {
-            CKSyncEngine.PendingRecordZoneChange.deleteRecord(Self.itemRecordID(for: $0))
+
+        let shouldSendZoneChanges = !zoneChanges.isEmpty
+            || !engine.state.pendingRecordZoneChanges.isEmpty
+            || !engine.state.pendingDatabaseChanges.isEmpty
+        if shouldSendZoneChanges {
+            do {
+                try await engine.sendChanges()
+            } catch {
+                log("sendChanges 失败: \(error)")
+                flushError = Self.friendlyError(error)
+            }
         }
-        engine.state.add(pendingRecordZoneChanges: changes)
-        for id in ids {
-            await deleteImageAsset(for: id)
+
+        // 3. 清理 ClipboardAssetsZone 中待删原图资产；失败时保留在 outbox，等待下轮重试。
+        let postSendOutbox = await store.pendingSyncOutbox()
+        for id in postSendOutbox.pendingAssetDeleteIDs {
+            switch await deleteImageAsset(for: id) {
+            case .deletedOrAbsent:
+                await store.markAssetDeleted(id: id)
+            case .retryableFailure(let error):
+                flushError = Self.friendlyError(error)
+            }
         }
-        do {
-            try await engine.sendChanges()
-        } catch {
-            log("sendChanges(delete) 失败: \(error)")
-            await setStatus(.error(Self.friendlyError(error)))
+
+        if let flushError {
+            lastCycleError = flushError
+            await setStatus(.error(flushError))
         }
     }
 
@@ -300,24 +345,28 @@ public actor ClipboardSyncEngine {
 
     // MARK: - 原图独立 Zone 读写
 
-    private func ensureAssetZone() async -> Bool {
-        if assetZoneReady { return true }
-        guard let container else { return false }
+    private func ensureAssetZone() async -> Result<Void, Error> {
+        if assetZoneReady { return .success(()) }
+        guard let container else { return .failure(CKError(.notAuthenticated)) }
         do {
             _ = try await container.privateCloudDatabase.save(CKRecordZone(zoneID: Self.assetZoneID))
             assetZoneReady = true
-            return true
+            return .success(())
         } catch {
             log("ensureAssetZone 失败: \(error)")
-            return false
+            return .failure(error)
         }
     }
 
-    private func uploadImageAsset(for id: UUID) async {
-        guard let container else { return }
+    private func uploadImageAsset(for id: UUID) async -> AssetUploadOutcome {
+        guard let container else { return .retryableFailure(CKError(.notAuthenticated)) }
         let fileURL = await store.assetURL(for: id)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        guard await ensureAssetZone() else { return }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return .missingLocalFile
+        }
+        if case .failure(let zoneError) = await ensureAssetZone() {
+            return .retryableFailure(zoneError)
+        }
 
         let record = CKRecord(recordType: Self.assetRecordType, recordID: Self.assetRecordID(for: id))
         record["itemID"] = id.uuidString as CKRecordValue
@@ -344,15 +393,26 @@ public actor ClipboardSyncEngine {
             container.privateCloudDatabase.add(op)
         }
         if let uploadError {
-            log("uploadImageAsset 失败 id=\(id.uuidString): \(uploadError)")
+            log("uploadImageAsset 失败，保留待重试 id=\(id.uuidString): \(uploadError)")
+            return .retryableFailure(uploadError)
         } else {
             log("uploadImageAsset 成功 id=\(id.uuidString)")
+            return .uploaded
         }
     }
 
-    private func deleteImageAsset(for id: UUID) async {
-        guard let container else { return }
-        _ = try? await container.privateCloudDatabase.deleteRecord(withID: Self.assetRecordID(for: id))
+    private func deleteImageAsset(for id: UUID) async -> AssetDeleteOutcome {
+        guard let container else { return .retryableFailure(CKError(.notAuthenticated)) }
+        do {
+            _ = try await container.privateCloudDatabase.deleteRecord(withID: Self.assetRecordID(for: id))
+            log("deleteImageAsset 成功 id=\(id.uuidString)")
+            return .deletedOrAbsent
+        } catch let ckError as CKError where ckError.code == .unknownItem || ckError.code == .zoneNotFound {
+            return .deletedOrAbsent
+        } catch {
+            log("deleteImageAsset 失败，保留待重试 id=\(id.uuidString): \(error)")
+            return .retryableFailure(error)
+        }
     }
 
     // MARK: - CKSyncEngineDelegate 事件处理
@@ -369,11 +429,8 @@ public actor ClipboardSyncEngine {
             case .signIn:
                 let zone = CKRecordZone(zoneID: Self.itemZoneID)
                 syncEngine.state.add(pendingDatabaseChanges: [.saveZone(zone)])
-                let existing = await store.allItems()
-                syncEngine.state.add(pendingRecordZoneChanges: existing.map {
-                    .saveRecord(Self.itemRecordID(for: $0.id))
-                })
                 await setStatus(.idle)
+                Task { await self.flushPendingChanges() }
             case .signOut, .switchAccounts:
                 await setStatus(.unavailable("iCloud 账号已切换或退出"))
             @unknown default:
@@ -383,21 +440,22 @@ public actor ClipboardSyncEngine {
         case .fetchedRecordZoneChanges(let changes):
             log("fetchedRecordZoneChanges mods=\(changes.modifications.count) dels=\(changes.deletions.count)")
             var didMutate = false
-            var duplicateIDsToDelete: [UUID] = []
 
             for modification in changes.modifications {
                 let record = modification.record
                 guard record.recordType == Self.itemRecordType,
                       let parsed = Self.decodeItem(from: record)
                 else { continue }
-                if let encoded = Self.encodeSystemFields(record) {
-                    await store.saveRecordSystemFields(encoded, for: parsed.item.id)
-                }
-                let superseded = await store.applyRemoteUpsert(
+                _ = await store.applyRemoteUpsert(
                     parsed.item,
                     thumbnailData: parsed.thumbnailData
                 )
-                duplicateIDsToDelete.append(contentsOf: superseded)
+                // 仅当记录未被本地待删队列忽略或当场淘汰时写入 systemFields。
+                if await store.item(for: parsed.item.id) != nil,
+                   let encoded = Self.encodeSystemFields(record)
+                {
+                    await store.saveRecordSystemFields(encoded, for: parsed.item.id)
+                }
                 didMutate = true
             }
 
@@ -409,15 +467,11 @@ public actor ClipboardSyncEngine {
                 }
             }
 
-            if !duplicateIDsToDelete.isEmpty {
-                let deletes = duplicateIDsToDelete.map {
-                    CKSyncEngine.PendingRecordZoneChange.deleteRecord(Self.itemRecordID(for: $0))
-                }
-                syncEngine.state.add(pendingRecordZoneChanges: deletes)
-            }
-
             if didMutate {
                 await onDidUpdate()
+                if !isFetchingChanges, !(await store.pendingSyncOutbox().isEmpty) {
+                    Task { await self.flushPendingChanges() }
+                }
             }
 
         case .sentDatabaseChanges(let sent):
@@ -430,12 +484,30 @@ public actor ClipboardSyncEngine {
             }
 
         case .sentRecordZoneChanges(let sent):
-            log("sentRecordZoneChanges saved=\(sent.savedRecords.count) deleted=\(sent.deletedRecordIDs.count) failedSaves=\(sent.failedRecordSaves.count)")
+            log("sentRecordZoneChanges saved=\(sent.savedRecords.count) deleted=\(sent.deletedRecordIDs.count) failedSaves=\(sent.failedRecordSaves.count) failedDeletes=\(sent.failedRecordDeletes.count)")
             for saved in sent.savedRecords {
-                if let uuid = UUID(uuidString: saved.recordID.recordName),
-                   let encoded = Self.encodeSystemFields(saved)
-                {
-                    await store.saveRecordSystemFields(encoded, for: uuid)
+                if let uuid = UUID(uuidString: saved.recordID.recordName) {
+                    await store.markRecordSaved(
+                        id: uuid,
+                        systemFields: Self.encodeSystemFields(saved),
+                        savedUpdatedAt: saved["updatedAt"] as? Date
+                    )
+                }
+            }
+            for deletedRecordID in sent.deletedRecordIDs {
+                if let uuid = UUID(uuidString: deletedRecordID.recordName) {
+                    await store.markRecordDeleted(id: uuid)
+                }
+            }
+            for (recordID, error) in sent.failedRecordDeletes {
+                guard let uuid = UUID(uuidString: recordID.recordName) else { continue }
+                if error.code == .unknownItem || error.code == .zoneNotFound {
+                    await store.markRecordDeleted(id: uuid)
+                } else {
+                    let msg = Self.friendlyError(error)
+                    log("failedRecordDelete \(recordID.recordName): code=\(error.code.rawValue) \(error.localizedDescription)")
+                    lastCycleError = msg
+                    await setStatus(.error(msg))
                 }
             }
             for failedSave in sent.failedRecordSaves {
@@ -450,15 +522,20 @@ public actor ClipboardSyncEngine {
                     if let serverRecord = failedSave.error.serverRecord,
                        let parsed = Self.decodeItem(from: serverRecord)
                     {
-                        if let encoded = Self.encodeSystemFields(serverRecord) {
-                            await store.saveRecordSystemFields(encoded, for: parsed.item.id)
-                        }
                         let local = await store.item(for: parsed.item.id)
                         if let local, local.updatedAt > parsed.item.updatedAt {
+                            if let encoded = Self.encodeSystemFields(serverRecord) {
+                                await store.saveRecordSystemFields(encoded, for: parsed.item.id)
+                            }
                             // 本地比服务端新：基于最新 serverRecord systemFields 重新排队发送。
                             syncEngine.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
                         } else {
                             _ = await store.applyRemoteUpsert(parsed.item, thumbnailData: parsed.thumbnailData)
+                            if await store.item(for: parsed.item.id) != nil,
+                               let encoded = Self.encodeSystemFields(serverRecord)
+                            {
+                                await store.saveRecordSystemFields(encoded, for: parsed.item.id)
+                            }
                             await onDidUpdate()
                         }
                     }

@@ -137,28 +137,22 @@ public actor ClipboardManager {
     }
 
     public func togglePin(id: UUID) async {
-        guard let updated = await store.togglePin(id: id) else { return }
+        guard await store.togglePin(id: id) != nil else { return }
         await broadcastSnapshot()
-        if let engine = syncEngine {
-            Task { await engine.enqueueSave(item: updated, uploadFullImage: false) }
-        }
+        scheduleFlushIfReady()
     }
 
     public func delete(id: UUID) async {
         guard await store.delete(id: id) else { return }
         await broadcastSnapshot()
-        if let engine = syncEngine {
-            Task { await engine.enqueueDelete(ids: [id]) }
-        }
+        scheduleFlushIfReady()
     }
 
     public func clearAll(keepPinned: Bool = false) async {
         let removed = await store.clearAll(keepPinned: keepPinned)
         guard !removed.isEmpty else { return }
         await broadcastSnapshot()
-        if let engine = syncEngine {
-            Task { await engine.enqueueDelete(ids: removed) }
-        }
+        scheduleFlushIfReady()
     }
 
     public func thumbnailData(for id: UUID) async -> Data? {
@@ -177,17 +171,13 @@ public actor ClipboardManager {
             return
         }
         await broadcastSnapshot()
+        scheduleFlushIfReady()
+    }
+
+    private func scheduleFlushIfReady() {
         guard let engine = syncEngine else { return }
-        let upserted = result.upserted
-        let isNewImageAsset = result.isNewImageAsset
-        let deletions = result.evictedIDs + result.deletedIDs
         Task {
-            if let upserted {
-                await engine.enqueueSave(item: upserted, uploadFullImage: isNewImageAsset)
-            }
-            if !deletions.isEmpty {
-                await engine.enqueueDelete(ids: deletions)
-            }
+            await engine.flushPendingChanges()
         }
     }
 
